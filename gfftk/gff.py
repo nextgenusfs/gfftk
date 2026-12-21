@@ -4,7 +4,6 @@ import io
 import random
 import re
 import sys
-import types
 import uuid
 from collections import OrderedDict
 from urllib.parse import quote, unquote
@@ -92,18 +91,50 @@ def split_combined_gff_fasta(filename):
     return gff_content, fasta_content
 
 
-def start_end_gap(seq, coords):
-    if seq.startswith("N"):
-        oldLen = len(seq)
-        seq = seq.lstrip("N")
-        numLeftStripped = oldLen - len(seq)
-        coords[0] = (coords[0][0] + numLeftStripped, coords[0][1])
-    if seq.endswith("N"):
-        oldLen = len(seq)
-        seq = seq.rstrip("N")
-        numRightStripped = oldLen - len(seq)
-        coords[-1] = (coords[-1][0], coords[-1][1] - numRightStripped)
-    return seq, coords
+def start_end_gap(seq, coords, strand=None):
+    """Trim leading and trailing N/n gap bases and adjust exon coordinates.
+
+    ``seq`` is assumed to be in forward-strand genomic order (left-to-right),
+    matching ``getSeqRegions``. When ``strand == "-"`` (or descending input
+    coordinates when ``strand`` is omitted), the returned coordinate list keeps
+    descending transcript order.
+    """
+    if not coords:
+        return seq.strip("Nn"), []
+    descending = (
+        strand == "-" if strand is not None else (len(coords) > 1 and coords[0][0] > coords[-1][0])
+    )
+    asc_coords = sorted(coords, key=lambda tup: tup[0])
+
+    left_stripped = len(seq) - len(seq.lstrip("Nn"))
+    if left_stripped:
+        seq = seq[left_stripped:]
+        rem = left_stripped
+        while rem > 0 and asc_coords:
+            s, e = asc_coords[0]
+            exon_len = e - s + 1
+            if rem >= exon_len:
+                asc_coords.pop(0)
+                rem -= exon_len
+            else:
+                asc_coords[0] = (s + rem, e)
+                rem = 0
+
+    right_stripped = len(seq) - len(seq.rstrip("Nn"))
+    if right_stripped:
+        seq = seq[:-right_stripped]
+        rem = right_stripped
+        while rem > 0 and asc_coords:
+            s, e = asc_coords[-1]
+            exon_len = e - s + 1
+            if rem >= exon_len:
+                asc_coords.pop()
+                rem -= exon_len
+            else:
+                asc_coords[-1] = (s, e - rem)
+                rem = 0
+
+    return seq, (list(reversed(asc_coords)) if descending else asc_coords)
 
 
 def _process_introns_to_exons(Genes, introns_by_parent, idParent, mrna_coordinates=None):
@@ -328,56 +359,69 @@ def _calculate_utrs_for_transcript(gene_data, transcript_idx, utr_introns=None):
 
         # Handle both single-exon and multi-exon transcripts
         if len(mrna_coords) >= 1 and len(cds_coords) >= 1:
-            # Calculate overall mRNA boundaries from all exons
-            mrna_start = min(coord[0] for coord in mrna_coords)
-            mrna_end = max(coord[1] for coord in mrna_coords)
-
-            # Find the overall CDS boundaries
-            cds_start = min(coord[0] for coord in cds_coords)
-            cds_end = max(coord[1] for coord in cds_coords)
-
-            # Calculate UTRs
-            utr5_coords = []
-            utr3_coords = []
-
-            # 5' UTR: from mRNA start to CDS start
-            if mrna_start < cds_start:
-                utr5_region = (mrna_start, cds_start - 1)
-                # Subtract any 5' UTR introns to get exonic UTR coordinates
-                utr5_coords = _subtract_introns_from_region(
-                    utr5_region, utr_introns.get("5utr", [])
-                )
-
-            # 3' UTR: from CDS end to mRNA end
-            if cds_end < mrna_end:
-                utr3_region = (cds_end + 1, mrna_end)
-                # Subtract any 3' UTR introns to get exonic UTR coordinates
-                utr3_coords = _subtract_introns_from_region(
-                    utr3_region, utr_introns.get("3utr", [])
-                )
-
             # Ensure UTR lists exist and are properly sized
             if "5UTR" not in gene_data:
                 gene_data["5UTR"] = []
             if "3UTR" not in gene_data:
                 gene_data["3UTR"] = []
 
-            # Extend lists safely without while loops
             max_needed = transcript_idx + 1
-
-            # Extend 5UTR list if needed
             current_5utr_size = len(gene_data["5UTR"])
             if current_5utr_size < max_needed:
                 gene_data["5UTR"].extend([[] for _ in range(max_needed - current_5utr_size)])
 
-            # Extend 3UTR list if needed
             current_3utr_size = len(gene_data["3UTR"])
             if current_3utr_size < max_needed:
                 gene_data["3UTR"].extend([[] for _ in range(max_needed - current_3utr_size)])
 
-            # Store UTR coordinates
-            gene_data["5UTR"][transcript_idx] = utr5_coords
-            gene_data["3UTR"][transcript_idx] = utr3_coords
+            # Preserve explicit UTR annotations when already present
+            has_5utr = bool(gene_data["5UTR"][transcript_idx])
+            has_3utr = bool(gene_data["3UTR"][transcript_idx])
+            if has_5utr and has_3utr:
+                return
+
+            # Find the overall CDS boundaries
+            cds_start = min(coord[0] for coord in cds_coords)
+            cds_end = max(coord[1] for coord in cds_coords)
+
+            # Intersect each mRNA exon with the flanking regions outside CDS
+            # so introns within multi-exon UTRs are preserved
+            left_regions = []
+            right_regions = []
+            for ex_s, ex_e in sorted(mrna_coords, key=lambda coord: coord[0]):
+                if ex_s < cds_start:
+                    left_regions.append((ex_s, min(ex_e, cds_start - 1)))
+                if ex_e > cds_end:
+                    right_regions.append((max(ex_s, cds_end + 1), ex_e))
+
+            strand = gene_data.get("strand", "+")
+            if strand == "-":
+                raw_5utr = right_regions
+                raw_3utr = left_regions
+            else:
+                raw_5utr = left_regions
+                raw_3utr = right_regions
+
+            utr5_coords = []
+            for region in raw_5utr:
+                utr5_coords.extend(
+                    _subtract_introns_from_region(region, utr_introns.get("5utr", []))
+                )
+
+            utr3_coords = []
+            for region in raw_3utr:
+                utr3_coords.extend(
+                    _subtract_introns_from_region(region, utr_introns.get("3utr", []))
+                )
+
+            reverse_order = strand == "-"
+            utr5_coords.sort(key=lambda coord: coord[0], reverse=reverse_order)
+            utr3_coords.sort(key=lambda coord: coord[0], reverse=reverse_order)
+
+            if not has_5utr:
+                gene_data["5UTR"][transcript_idx] = utr5_coords
+            if not has_3utr:
+                gene_data["3UTR"][transcript_idx] = utr3_coords
 
     except Exception:
         # Silently fail to avoid breaking the parser
@@ -612,8 +656,10 @@ def _gff_default_parser(gff, fasta, Genes):
             "pseudogene",
             "five_prime_UTR",
             "five_prime_utr",
+            "five_prime_UTR_intron",
             "three_prime_UTR",
             "three_prime_utr",
+            "three_prime_UTR_intron",
             "intron",
             "noncoding_exon",
             "pseudogenic_exon",
@@ -1863,10 +1909,12 @@ def _gff_ncbi_parser(gff, fasta, Genes):
 
 
 def validate_models(annotation, fadict, logger=sys.stderr.write, table=1, gap_filter=False):
-    if isinstance(logger, types.BuiltinFunctionType):
+    if hasattr(logger, "info"):
+        log = logger.info
+    elif callable(logger):
         log = logger
     else:
-        log = logger.info
+        log = sys.stderr.write
     # loop through and make sure CDS and exons are properly sorted and codon_start is correct, translate to protein space
     # try to use multithreading here, not sure its necessary but new syntax for me with concurrent
     results = []
@@ -1878,7 +1926,9 @@ def validate_models(annotation, fadict, logger=sys.stderr.write, table=1, gap_fi
                     k,
                     v,
                     fadict,
-                    {"gap_filter": gap_filter, "table": table, "logger": logger},
+                    gap_filter=gap_filter,
+                    table=table,
+                    logger=logger,
                 )
             )
             # check, update = validate_and_translate_models(v, SeqRecords, gap_filter=gap_filter, table=table, logger=logger)
@@ -1919,10 +1969,12 @@ def validate_models(annotation, fadict, logger=sys.stderr.write, table=1, gap_fi
 def validate_and_translate_models(
     k, v, SeqRecords, gap_filter=False, table=1, logger=sys.stderr.write
 ):
-    if isinstance(logger, types.BuiltinFunctionType):
+    if hasattr(logger, "info"):
+        log = logger.info
+    elif callable(logger):
         log = logger
     else:
-        log = logger.info
+        log = sys.stderr.write
     # take the Genes dictionary and validate gene models
     # loop through and make sure CDS and exons are properly sorted and codon_start is correct, translate to protein space
     # return sorted mRNA, sorted CDS, transcripts, translations, proper phase
@@ -1974,7 +2026,7 @@ def validate_and_translate_models(
                     results["score"] = [v["score"][idx] for idx in exon_indices]
             mrnaSeq = getSeqRegions(SeqRecords, v["contig"], sortedExons)
             if gap_filter:
-                mrnaSeq, sortedExons = start_end_gap(mrnaSeq, sortedExons)
+                mrnaSeq, sortedExons = start_end_gap(mrnaSeq, sortedExons, strand=v["strand"])
             results["mRNA"].append(sortedExons)
             results["transcript"].append(mrnaSeq)
         if v["type"][i] in ["mRNA", "transcript"]:
@@ -2005,10 +2057,45 @@ def validate_and_translate_models(
                 # get the codon_start from the first CDS phase + 1
                 cdsSeq = getSeqRegions(SeqRecords, v["contig"], sortedCDS)
                 if gap_filter:
-                    cdsSeq, v["CDS"][i] = start_end_gap(cdsSeq, v["CDS"][i])
+                    orig_cds_len = len(sortedCDS)
+                    orig_phase0 = sortedPhase[0] if sortedPhase else 0
+                    left_n = len(cdsSeq) - len(cdsSeq.lstrip("Nn"))
+                    trimmed_left_seq = cdsSeq[left_n:]
+                    right_n = len(trimmed_left_seq) - len(trimmed_left_seq.rstrip("Nn"))
+                    cdsSeq, trimmedCDS = start_end_gap(cdsSeq, sortedCDS, strand=v["strand"])
+                    if len(trimmedCDS) != orig_cds_len:
+                        asc_orig = sorted(sortedCDS, key=lambda tup: tup[0])
+                        rem_l = left_n
+                        drop_left = 0
+                        for s, e in asc_orig:
+                            el = e - s + 1
+                            if rem_l >= el:
+                                drop_left += 1
+                                rem_l -= el
+                            else:
+                                break
+                        rem_r = right_n
+                        drop_right = 0
+                        for s, e in reversed(asc_orig):
+                            el = e - s + 1
+                            if rem_r >= el:
+                                drop_right += 1
+                                rem_r -= el
+                            else:
+                                break
+                        if v["strand"] == "-":
+                            drop_5p, drop_3p = drop_right, drop_left
+                        else:
+                            drop_5p, drop_3p = drop_left, drop_right
+                        end_idx = len(sortedPhase) - drop_3p if drop_3p else len(sortedPhase)
+                        sortedPhase = sortedPhase[drop_5p:end_idx]
+                    stripped_5p = right_n if v["strand"] == "-" else left_n
+                    if stripped_5p and sortedPhase and sortedPhase[0] != "?":
+                        sortedPhase = [(int(orig_phase0) - stripped_5p) % 3] + sortedPhase[1:]
+                    sortedCDS = trimmedCDS
                 protSeq, codon_start = (None,) * 2
                 if (
-                    "?" in v["phase"][i]
+                    "?" in sortedPhase
                 ):  # dont know the phase -- malformed GFF3, try to find best CDS
                     translateResults = []
                     for y in [1, 2, 3]:
@@ -2020,7 +2107,12 @@ def validate_and_translate_models(
                     sortedResults = sorted(translateResults, key=lambda tup: tup[1])
                     codon_start = sortedResults[0][0]
                     protSeq = sortedResults[0][2]
-                    v["phase"][i] = codon_start - 1
+                    resolved_phase = codon_start - 1
+                    new_phases = []
+                    for s, e in sortedCDS:
+                        new_phases.append(resolved_phase)
+                        resolved_phase = (resolved_phase - (e - s + 1)) % 3
+                    sortedPhase = new_phases
                 else:
                     try:
                         codon_start = int(sortedPhase[0]) + 1
@@ -2034,7 +2126,7 @@ def validate_and_translate_models(
                     if v["strand"] == "+":
                         cdsSeq = cdsSeq[codon_start - 1 :]
                     elif v["strand"] == "-":
-                        endTrunc = len(cdsSeq) - codon_start - 1
+                        endTrunc = len(cdsSeq) - (codon_start - 1)
                         cdsSeq = cdsSeq[0:endTrunc]
                     else:
                         log(f"ERROR nonsensical strand ({v['strand']}) for gene {v['ids'][i]}")
@@ -2053,6 +2145,9 @@ def validate_and_translate_models(
                         results["partialStart"].append(True)
                     if protSeq.rstrip("*").count("*") > 0:
                         results["pseudo"] = True
+                else:
+                    results["partialStop"].append(True)
+                    results["partialStart"].append(True)
         else:
             results["CDS"].append([])
             results["phase"].append([])
@@ -2062,19 +2157,16 @@ def validate_and_translate_models(
             results["partialStop"].append(None)
             results["protein"].append(None)
             results["cds_transcript"].append(None)
-        # since its possible updated the mRNA/CDS fields, double check that gene coordinates are ok
-        all_mRNA_coords = [item for sublist in results["mRNA"] for item in sublist]
-        try:
-            results["location"] = (
-                min(all_mRNA_coords, key=lambda item: item[0])[0],
-                max(all_mRNA_coords, key=lambda item: item[1])[1],
-            )
-        except ValueError:
-            continue
-        # clean up any repeated synonym
-        if len(v["gene_synonym"]) > 1:
-            uniqueSynonyms = set(v["gene_synonym"])
-            results["gene_synonym"] = list(uniqueSynonyms)
+    # since its possible updated the mRNA/CDS fields, double check that gene coordinates are ok
+    all_mRNA_coords = [item for sublist in results["mRNA"] for item in sublist]
+    if all_mRNA_coords:
+        results["location"] = (
+            min(all_mRNA_coords, key=lambda item: item[0])[0],
+            max(all_mRNA_coords, key=lambda item: item[1])[1],
+        )
+    # preserve and deduplicate gene synonyms (including single-entry lists)
+    if v.get("gene_synonym"):
+        results["gene_synonym"] = list(dict.fromkeys(v["gene_synonym"]))
     return (k, results)
 
 
@@ -3551,10 +3643,11 @@ def dict2gtf(infile, output=False, source=False):
                         )
                     )
             if not v["partialStart"][i]:
+                cds0 = v["CDS"][i][0]
                 if v["strand"] == "+":
-                    startCodon = (v["CDS"][i][0][0], v["CDS"][i][0][0] + 2)
+                    startCodon = (cds0[0], min(cds0[0] + 2, cds0[1]))
                 else:
-                    startCodon = (v["CDS"][i][0][1] - 2, v["CDS"][i][0][1])
+                    startCodon = (max(cds0[1] - 2, cds0[0]), cds0[1])
                 gtfout.write(
                     "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
                         v["contig"],
@@ -3570,6 +3663,7 @@ def dict2gtf(infile, output=False, source=False):
                 )
             current_phase = v["codon_start"][i] - 1
             for x, cds in enumerate(v["CDS"][i]):
+                cds_len = int(cds[1]) - int(cds[0]) + 1
                 if v["partialStop"][
                     i
                 ]:  # then just write the whole CDS as no reason to move codon back
@@ -3587,45 +3681,73 @@ def dict2gtf(infile, output=False, source=False):
                         )
                     )
                 else:
-                    current_phase = (current_phase - (int(cds[1]) - int(cds[0]) + 1)) % 3
-                    if current_phase == 3:
-                        current_phase = 0
+                    is_last = x == len(v["CDS"][i]) - 1
                     if v["strand"] == "+":
-                        if x == len(v["CDS"][i]) - 1:  # this is last one
-                            gtfout.write(
-                                "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                    v["contig"],
-                                    new_source,
-                                    "CDS",
-                                    cds[0],
-                                    cds[1] - 3,
-                                    0,
-                                    v["strand"],
-                                    current_phase,
-                                    attributes,
-                                )
-                            )
-                            gtfout.write(
-                                "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                    v["contig"],
-                                    new_source,
-                                    "stop_codon",
-                                    cds[1] - 2,
-                                    cds[1],
-                                    0,
-                                    v["strand"],
-                                    0,
-                                    attributes,
-                                )
-                            )
-                        else:
-                            try:
+                        if is_last:  # this is last one
+                            if cds_len > 3:
                                 gtfout.write(
                                     "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
                                         v["contig"],
                                         new_source,
                                         "CDS",
                                         cds[0],
+                                        cds[1] - 3,
+                                        0,
+                                        v["strand"],
+                                        current_phase,
+                                        attributes,
+                                    )
+                                )
+                                gtfout.write(
+                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                        v["contig"],
+                                        new_source,
+                                        "stop_codon",
+                                        cds[1] - 2,
+                                        cds[1],
+                                        0,
+                                        v["strand"],
+                                        0,
+                                        attributes,
+                                    )
+                                )
+                            else:
+                                gtfout.write(
+                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                        v["contig"],
+                                        new_source,
+                                        "stop_codon",
+                                        cds[0],
+                                        cds[1],
+                                        0,
+                                        v["strand"],
+                                        0,
+                                        attributes,
+                                    )
+                                )
+                        else:
+                            gtfout.write(
+                                "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                    v["contig"],
+                                    new_source,
+                                    "CDS",
+                                    cds[0],
+                                    cds[1],
+                                    0,
+                                    v["strand"],
+                                    current_phase,
+                                    attributes,
+                                )
+                            )
+                    else:
+                        if is_last:  # this is last one
+                            if cds_len > 3:
+                                gtfout.write(
+                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                        v["contig"],
+                                        new_source,
+                                        "CDS",
+                                        cds[0] + 3,
                                         cds[1],
                                         0,
                                         v["strand"],
@@ -3633,37 +3755,33 @@ def dict2gtf(infile, output=False, source=False):
                                         attributes,
                                     )
                                 )
-                            except IndexError:
-                                print(k, v)
-                                raise SystemExit(1)
-                    else:
-                        if x == len(v["CDS"][i]) - 1:  # this is last one
-                            gtfout.write(
-                                "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                    v["contig"],
-                                    new_source,
-                                    "CDS",
-                                    cds[0] + 3,
-                                    cds[1],
-                                    0,
-                                    v["strand"],
-                                    current_phase,
-                                    attributes,
+                                gtfout.write(
+                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                        v["contig"],
+                                        new_source,
+                                        "stop_codon",
+                                        cds[0],
+                                        cds[0] + 2,
+                                        0,
+                                        v["strand"],
+                                        0,
+                                        attributes,
+                                    )
                                 )
-                            )
-                            gtfout.write(
-                                "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                    v["contig"],
-                                    new_source,
-                                    "stop_codon",
-                                    cds[0],
-                                    cds[0] + 2,
-                                    0,
-                                    v["strand"],
-                                    0,
-                                    attributes,
+                            else:
+                                gtfout.write(
+                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                        v["contig"],
+                                        new_source,
+                                        "stop_codon",
+                                        cds[0],
+                                        cds[1],
+                                        0,
+                                        v["strand"],
+                                        0,
+                                        attributes,
+                                    )
                                 )
-                            )
                         else:
                             gtfout.write(
                                 "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
@@ -3678,6 +3796,7 @@ def dict2gtf(infile, output=False, source=False):
                                     attributes,
                                 )
                             )
+                current_phase = (current_phase - cds_len) % 3
             if len(v["3UTR"][i]) > 0:
                 for utr in v["3UTR"][i]:
                     gtfout.write(
