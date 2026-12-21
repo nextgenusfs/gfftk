@@ -1074,6 +1074,9 @@ def _gff_miniprot_parser(gff, fasta, Genes):
         "no_id": [],
     }
     SeqRecords = fasta2headers(fasta)
+    parsed_ids = []
+    parsed_id_set = set()
+    stop_codons = {}
     if isinstance(gff, io.BytesIO):
         gff.seek(0)
         infile = gff
@@ -1140,6 +1143,9 @@ def _gff_miniprot_parser(gff, fasta, Genes):
         # genbank gff files are incorrect for tRNA so check if gbkey exists and make up gene on the fly
         if feature in ["mRNA"]:
             if ID not in Genes:
+                if ID not in parsed_id_set:
+                    parsed_ids.append(ID)
+                    parsed_id_set.add(ID)
                 Genes[ID] = {
                     "name": Name,
                     "type": ["mRNA"],
@@ -1202,18 +1208,49 @@ def _gff_miniprot_parser(gff, fasta, Genes):
                     Genes[Parent]["phase"][i].append("?")
         elif feature in ["stop_codon"]:
             if Parent:
-                i = Genes[Parent]["ids"].index(Parent)
-                # here we need to extend the last CDS if + and first if - strand
-                if strand == "+":
-                    lt = Genes[Parent]["CDS"][i][-1]
-                    nLT = (lt[0], end)
-                    Genes[Parent]["CDS"][i][-1] = nLT
-                    Genes[Parent]["mRNA"][i][-1] = nLT
-                elif strand == "-":
-                    ft = Genes[Parent]["CDS"][i][0]
-                    nFT = (start, ft[1])
-                    Genes[Parent]["CDS"][i][0] = nFT
-                    Genes[Parent]["mRNA"][i][0] = nFT
+                stop_codons.setdefault(Parent, []).append((contig, strand, start, end))
+    for parent in parsed_ids:
+        g = Genes[parent]
+        i = g["ids"].index(parent)
+        cds_list = g["CDS"][i]
+        if not cds_list:
+            continue
+        strand = g["strand"]
+        indices = sorted(
+            range(len(cds_list)),
+            key=lambda idx: cds_list[idx],
+            reverse=(strand == "-"),
+        )
+        g["CDS"][i] = [g["CDS"][i][idx] for idx in indices]
+        g["mRNA"][i] = [g["mRNA"][i][idx] for idx in indices]
+        g["phase"][i] = [g["phase"][i][idx] for idx in indices]
+        if len(g["score"]) == len(cds_list):
+            g["score"] = [g["score"][idx] for idx in indices]
+        if len(g["target"]) == len(cds_list):
+            g["target"] = [g["target"][idx] for idx in indices]
+        for s_contig, s_strand, s_start, s_end in stop_codons.get(parent, []):
+            if (
+                s_contig != g["contig"]
+                or s_strand != strand
+                or s_start < 1
+                or not (0 <= s_end - s_start <= 2)
+            ):
+                continue
+            lo, hi = g["CDS"][i][-1]
+            if strand == "+":
+                if lo <= s_start and s_end <= hi and s_end == hi:
+                    continue
+                elif s_start == hi + 1:
+                    g["CDS"][i][-1] = (lo, s_end)
+                    g["mRNA"][i][-1] = (lo, s_end)
+                    g["location"] = (g["location"][0], max(g["location"][1], s_end))
+            elif strand == "-":
+                if lo <= s_start and s_end <= hi and s_start == lo:
+                    continue
+                elif s_end + 1 == lo:
+                    g["CDS"][i][-1] = (s_start, hi)
+                    g["mRNA"][i][-1] = (s_start, hi)
+                    g["location"] = (min(g["location"][0], s_start), g["location"][1])
     if not isinstance(gff, (io.BytesIO, io.StringIO)):
         infile.close()
     return Genes, errors
@@ -1916,10 +1953,25 @@ def validate_and_translate_models(
             "tmRNA",
             "telomerase_RNA",
         ]:
-            if v["strand"] == "+":
-                sortedExons = sorted(v["mRNA"][i], key=lambda tup: tup[0])
-            else:
-                sortedExons = sorted(v["mRNA"][i], key=lambda tup: tup[0], reverse=True)
+            exon_indices = sorted(
+                range(len(v["mRNA"][i])),
+                key=lambda idx: v["mRNA"][i][idx][0],
+                reverse=(v["strand"] != "+"),
+            )
+            sortedExons = [v["mRNA"][i][idx] for idx in exon_indices]
+            if i == 0 and len(v["ids"]) == 1:
+                if (
+                    "target" in v
+                    and isinstance(v["target"], list)
+                    and len(v["target"]) == len(v["mRNA"][0])
+                ):
+                    results["target"] = [v["target"][idx] for idx in exon_indices]
+                if (
+                    "score" in v
+                    and isinstance(v["score"], list)
+                    and len(v["score"]) == len(v["mRNA"][0])
+                ):
+                    results["score"] = [v["score"][idx] for idx in exon_indices]
             mrnaSeq = getSeqRegions(SeqRecords, v["contig"], sortedExons)
             if gap_filter:
                 mrnaSeq, sortedExons = start_end_gap(mrnaSeq, sortedExons)
