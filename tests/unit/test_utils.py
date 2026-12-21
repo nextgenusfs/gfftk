@@ -3,6 +3,7 @@ Unit tests for the utils module.
 """
 
 import os
+import sys
 import tempfile
 
 import pytest
@@ -116,8 +117,9 @@ class TestUtils:
 
     def test_which2(self):
         """Test the which2 function."""
-        # Test with a command that should exist on most systems
-        result = which2("python")
+        # Test with the current Python interpreter executable (works with python3/python)
+        exe = os.path.basename(sys.executable)
+        result = which2(exe) or which2(sys.executable)
         assert result is not None
         assert os.path.exists(result)
 

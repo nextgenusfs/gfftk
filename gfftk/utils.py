@@ -53,10 +53,13 @@ def is_gzipped(filepath):
 
 
 def is_text_file(filepath):
-    """Checks if a file is likely a text file."""
+    """Checks if a file is likely a text file (rejects NUL bytes and invalid UTF-8)."""
     try:
-        with open(filepath, "r") as f:
-            f.read(4096)
+        with open(filepath, "rb") as f:
+            chunk = f.read(4096)
+        if b"\x00" in chunk:
+            return False
+        chunk.decode("utf-8")
         return True
     except UnicodeDecodeError:
         return False

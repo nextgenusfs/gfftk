@@ -1,5 +1,4 @@
 import argparse
-import os
 import shutil
 import sys
 import textwrap as _textwrap
@@ -43,9 +42,8 @@ class MyHelpFormatter(argparse.HelpFormatter):
 
     def __init__(self, prog):
         terminal_width = shutil.get_terminal_size().columns
-        os.environ["COLUMNS"] = str(terminal_width)
         max_help_position = min(max(24, terminal_width // 3), 40)
-        super().__init__(prog, max_help_position=max_help_position)
+        super().__init__(prog, max_help_position=max_help_position, width=terminal_width)
 
     def _get_help_string(self, action):
         """
@@ -112,7 +110,7 @@ class MyHelpFormatter(argparse.HelpFormatter):
         elif action.nargs == OPTIONAL:
             result = "[%s]" % get_metavar(1)
         elif action.nargs == ZERO_OR_MORE:
-            metavar = get_metavar(1)
+            metavar = get_metavar(2 if isinstance(action.metavar, tuple) else 1)
             if len(metavar) == 2:
                 result = "[%s [%s ...]]" % metavar
             else:

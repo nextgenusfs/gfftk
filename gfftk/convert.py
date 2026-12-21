@@ -7,8 +7,15 @@ from natsort import natsorted
 
 from .fasta import RevComp, fasta2lengths, softwrap
 from .genbank import dict2tbl, table2asn, tbl2dict
-from .gff import dict2combined_gff_fasta, dict2gff3, dict2gtf, gff2dict, gtf2dict
-from .utils import check_inputs, test_table2asn_functional, which2, zopen
+from .gff import (
+    dict2combined_gff_fasta,
+    dict2gff3,
+    dict2gff3alignments,
+    dict2gtf,
+    gff2dict,
+    gtf2dict,
+)
+from .utils import check_inputs, filter_annotations, test_table2asn_functional, which2, zopen
 
 
 def convert(args):
@@ -116,6 +123,11 @@ def convert(args):
                 grep=args.grep,
                 grepv=args.grepv,
             )
+        else:
+            sys.stderr.write(
+                f"ERROR: unsupported output format '{args.output_format}' for input format 'tbl'\n"
+            )
+            raise SystemExit(1)
     elif args.input_format == "gff3":
         if args.output_format == "gff3":
             gff2gff3(
@@ -201,6 +213,11 @@ def convert(args):
                 grep=args.grep,
                 grepv=args.grepv,
             )
+        else:
+            sys.stderr.write(
+                f"ERROR: unsupported output format '{args.output_format}' for input format 'gff3'\n"
+            )
+            raise SystemExit(1)
     elif args.input_format == "gtf":
         if args.output_format == "tbl":
             gtf2tbl(
@@ -265,9 +282,54 @@ def convert(args):
                 grep=args.grep,
                 grepv=args.grepv,
             )
+        else:
+            sys.stderr.write(
+                f"ERROR: unsupported output format '{args.output_format}' for input format 'gtf'\n"
+            )
+            raise SystemExit(1)
 
-    elif args.input_format == "miniprot":  # this is an alt GFF3 format
-        pass
+    elif args.input_format == "miniprot":
+        Genes = gff2dict(
+            args.input,
+            args.fasta,
+            gff_format="miniprot",
+            table=args.table,
+            debug=args.debug,
+        )
+        Genes = filter_annotations(Genes, grep=args.grep, grepv=args.grepv)
+        if args.output_format == "gff3":
+            dict2gff3(
+                Genes,
+                output=args.out,
+                debug=args.debug,
+                url_encode=getattr(args, "url_encode", False),
+            )
+        elif args.output_format == "proteins":
+            _dict2proteins(Genes, output=args.out, strip_stop=args.strip_stop)
+        elif args.output_format == "gtf":
+            dict2gtf(Genes, output=args.out)
+        elif args.output_format == "transcripts":
+            _dict2transcripts(Genes, output=args.out)
+        elif args.output_format == "cds-transcripts":
+            _dict2cdstranscripts(Genes, output=args.out)
+        elif args.output_format == "alignments":
+            dict2gff3alignments(Genes, output=args.out, debug=args.debug, alignments="protein")
+        elif args.output_format == "combined":
+            from .fasta import fasta2dict
+
+            dict2combined_gff_fasta(
+                Genes, fasta2dict(args.fasta), output=args.out, debug=args.debug
+            )
+        elif args.output_format == "tbl":
+            dict2tbl(Genes, _resolve_fasta_lengths(args.input, args.fasta), output=args.out)
+        else:
+            sys.stderr.write(
+                f"ERROR: unsupported output format '{args.output_format}' for input format 'miniprot'\n"
+            )
+            raise SystemExit(1)
+    else:
+        sys.stderr.write(f"ERROR: unsupported input format '{args.input_format}'\n")
+        raise SystemExit(1)
 
 
 def _dict2proteins(input, output=False, strip_stop=False):

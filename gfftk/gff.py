@@ -144,8 +144,8 @@ def is_combined_gff_fasta(filename):
             line = _decode_line(line)
             if line.startswith("##FASTA"):
                 return True
-            # Stop checking after we see the first FASTA header or too many lines
-            if line.startswith(">") or line.count("\n") > 10000:
+            # Stop checking after we see the first FASTA header
+            if line.startswith(">"):
                 break
     finally:
         if should_close:
@@ -3158,10 +3158,9 @@ def gff2dict(
 def simplifyGO(inputList):
     simple = []
     for x in inputList:
-        if x.startswith("GO:"):
-            simple.append(x.strip())
-        elif " " in x:
-            simple.append(x.split(" ")[1])
+        m = re.search(r"GO:\d+", str(x))
+        if m:
+            simple.append(m.group(0))
     return simple
 
 
@@ -3487,215 +3486,214 @@ def dict2gtf(infile, output=False, source=False):
     sGenes = natsorted(iter(infile.items()), key=_sortDict)
     sortedGenes = OrderedDict(sGenes)
     if output:
-        if output.endswith(".gz"):
-            copen = gzip.open
-            mopen = "wt"
+        if hasattr(output, "write"):
+            gtfout = output
+        elif output.endswith(".gz"):
+            gtfout = gzip.open(output, "wt")
         else:
-            copen = open
-            mopen = "w"
-        gtfout = copen(output, mopen)
+            gtfout = open(output, "w")
     else:
         gtfout = sys.stdout
-    for k, v in list(sortedGenes.items()):
-        for i in range(0, len(v["ids"])):
-            if len(v["CDS"][i]) < 1:
-                continue
-            # option to change source
-            if source:
-                new_source = source
-            else:
-                new_source = v["source"]
-            # create attributes string
-            attributes = 'gene_id "{:}"; transcript_id "{:}";'.format(k, v["ids"][i])
-            if len(v["5UTR"][i]) > 0:
-                for utr in v["5UTR"][i]:
-                    gtfout.write(
-                        "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                            v["contig"],
-                            new_source,
-                            "5UTR",
-                            utr[0],
-                            utr[1],
-                            0,
-                            v["strand"],
-                            0,
-                            attributes,
-                        )
-                    )
-            if not v["partialStart"][i]:
-                cds0 = v["CDS"][i][0]
-                if v["strand"] == "+":
-                    startCodon = (cds0[0], min(cds0[0] + 2, cds0[1]))
+    try:
+        for k, v in list(sortedGenes.items()):
+            for i in range(0, len(v["ids"])):
+                if len(v["CDS"][i]) < 1:
+                    continue
+                # option to change source
+                if source:
+                    new_source = source
                 else:
-                    startCodon = (max(cds0[1] - 2, cds0[0]), cds0[1])
-                gtfout.write(
-                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                        v["contig"],
-                        new_source,
-                        "start_codon",
-                        startCodon[0],
-                        startCodon[1],
-                        0,
-                        v["strand"],
-                        0,
-                        attributes,
-                    )
-                )
-            current_phase = v["codon_start"][i] - 1
-            for x, cds in enumerate(v["CDS"][i]):
-                cds_len = int(cds[1]) - int(cds[0]) + 1
-                if v["partialStop"][
-                    i
-                ]:  # then just write the whole CDS as no reason to move codon back
-                    gtfout.write(
-                        "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                            v["contig"],
-                            new_source,
-                            "CDS",
-                            cds[0],
-                            cds[1],
-                            0,
-                            v["strand"],
-                            current_phase,
-                            attributes,
+                    new_source = v["source"]
+                # create attributes string
+                attributes = 'gene_id "{:}"; transcript_id "{:}";'.format(k, v["ids"][i])
+                if len(v["5UTR"][i]) > 0:
+                    for utr in v["5UTR"][i]:
+                        gtfout.write(
+                            "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                v["contig"],
+                                new_source,
+                                "5UTR",
+                                utr[0],
+                                utr[1],
+                                0,
+                                v["strand"],
+                                0,
+                                attributes,
+                            )
                         )
-                    )
-                else:
-                    is_last = x == len(v["CDS"][i]) - 1
+                if not v["partialStart"][i]:
+                    cds0 = v["CDS"][i][0]
                     if v["strand"] == "+":
-                        if is_last:  # this is last one
-                            if cds_len > 3:
-                                gtfout.write(
-                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                        v["contig"],
-                                        new_source,
-                                        "CDS",
-                                        cds[0],
-                                        cds[1] - 3,
-                                        0,
-                                        v["strand"],
-                                        current_phase,
-                                        attributes,
-                                    )
-                                )
-                                gtfout.write(
-                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                        v["contig"],
-                                        new_source,
-                                        "stop_codon",
-                                        cds[1] - 2,
-                                        cds[1],
-                                        0,
-                                        v["strand"],
-                                        0,
-                                        attributes,
-                                    )
-                                )
-                            else:
-                                gtfout.write(
-                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                        v["contig"],
-                                        new_source,
-                                        "stop_codon",
-                                        cds[0],
-                                        cds[1],
-                                        0,
-                                        v["strand"],
-                                        0,
-                                        attributes,
-                                    )
-                                )
-                        else:
-                            gtfout.write(
-                                "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                    v["contig"],
-                                    new_source,
-                                    "CDS",
-                                    cds[0],
-                                    cds[1],
-                                    0,
-                                    v["strand"],
-                                    current_phase,
-                                    attributes,
-                                )
-                            )
+                        startCodon = (cds0[0], min(cds0[0] + 2, cds0[1]))
                     else:
-                        if is_last:  # this is last one
-                            if cds_len > 3:
-                                gtfout.write(
-                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                        v["contig"],
-                                        new_source,
-                                        "CDS",
-                                        cds[0] + 3,
-                                        cds[1],
-                                        0,
-                                        v["strand"],
-                                        current_phase,
-                                        attributes,
-                                    )
-                                )
-                                gtfout.write(
-                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                        v["contig"],
-                                        new_source,
-                                        "stop_codon",
-                                        cds[0],
-                                        cds[0] + 2,
-                                        0,
-                                        v["strand"],
-                                        0,
-                                        attributes,
-                                    )
-                                )
-                            else:
-                                gtfout.write(
-                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                        v["contig"],
-                                        new_source,
-                                        "stop_codon",
-                                        cds[0],
-                                        cds[1],
-                                        0,
-                                        v["strand"],
-                                        0,
-                                        attributes,
-                                    )
-                                )
-                        else:
-                            gtfout.write(
-                                "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
-                                    v["contig"],
-                                    new_source,
-                                    "CDS",
-                                    cds[0],
-                                    cds[1],
-                                    0,
-                                    v["strand"],
-                                    current_phase,
-                                    attributes,
-                                )
-                            )
-                current_phase = (current_phase - cds_len) % 3
-            if len(v["3UTR"][i]) > 0:
-                for utr in v["3UTR"][i]:
+                        startCodon = (max(cds0[1] - 2, cds0[0]), cds0[1])
                     gtfout.write(
                         "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
                             v["contig"],
                             new_source,
-                            "3UTR",
-                            utr[0],
-                            utr[1],
+                            "start_codon",
+                            startCodon[0],
+                            startCodon[1],
                             0,
                             v["strand"],
                             0,
                             attributes,
                         )
                     )
-            if i == len(v["ids"]) - 1:
-                gtfout.write("\n")
-    if output:
-        gtfout.close()
+                current_phase = v["codon_start"][i] - 1
+                for x, cds in enumerate(v["CDS"][i]):
+                    cds_len = int(cds[1]) - int(cds[0]) + 1
+                    if v["partialStop"][i]:
+                        gtfout.write(
+                            "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                v["contig"],
+                                new_source,
+                                "CDS",
+                                cds[0],
+                                cds[1],
+                                0,
+                                v["strand"],
+                                current_phase,
+                                attributes,
+                            )
+                        )
+                    else:
+                        is_last = x == len(v["CDS"][i]) - 1
+                        if v["strand"] == "+":
+                            if is_last:
+                                if cds_len > 3:
+                                    gtfout.write(
+                                        "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                            v["contig"],
+                                            new_source,
+                                            "CDS",
+                                            cds[0],
+                                            cds[1] - 3,
+                                            0,
+                                            v["strand"],
+                                            current_phase,
+                                            attributes,
+                                        )
+                                    )
+                                    gtfout.write(
+                                        "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                            v["contig"],
+                                            new_source,
+                                            "stop_codon",
+                                            cds[1] - 2,
+                                            cds[1],
+                                            0,
+                                            v["strand"],
+                                            0,
+                                            attributes,
+                                        )
+                                    )
+                                else:
+                                    gtfout.write(
+                                        "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                            v["contig"],
+                                            new_source,
+                                            "stop_codon",
+                                            cds[0],
+                                            cds[1],
+                                            0,
+                                            v["strand"],
+                                            0,
+                                            attributes,
+                                        )
+                                    )
+                            else:
+                                gtfout.write(
+                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                        v["contig"],
+                                        new_source,
+                                        "CDS",
+                                        cds[0],
+                                        cds[1],
+                                        0,
+                                        v["strand"],
+                                        current_phase,
+                                        attributes,
+                                    )
+                                )
+                        else:
+                            if is_last:
+                                if cds_len > 3:
+                                    gtfout.write(
+                                        "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                            v["contig"],
+                                            new_source,
+                                            "CDS",
+                                            cds[0] + 3,
+                                            cds[1],
+                                            0,
+                                            v["strand"],
+                                            current_phase,
+                                            attributes,
+                                        )
+                                    )
+                                    gtfout.write(
+                                        "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                            v["contig"],
+                                            new_source,
+                                            "stop_codon",
+                                            cds[0],
+                                            cds[0] + 2,
+                                            0,
+                                            v["strand"],
+                                            0,
+                                            attributes,
+                                        )
+                                    )
+                                else:
+                                    gtfout.write(
+                                        "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                            v["contig"],
+                                            new_source,
+                                            "stop_codon",
+                                            cds[0],
+                                            cds[1],
+                                            0,
+                                            v["strand"],
+                                            0,
+                                            attributes,
+                                        )
+                                    )
+                            else:
+                                gtfout.write(
+                                    "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                        v["contig"],
+                                        new_source,
+                                        "CDS",
+                                        cds[0],
+                                        cds[1],
+                                        0,
+                                        v["strand"],
+                                        current_phase,
+                                        attributes,
+                                    )
+                                )
+                    current_phase = (current_phase - cds_len) % 3
+                if len(v["3UTR"][i]) > 0:
+                    for utr in v["3UTR"][i]:
+                        gtfout.write(
+                            "{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\t{:}\n".format(
+                                v["contig"],
+                                new_source,
+                                "3UTR",
+                                utr[0],
+                                utr[1],
+                                0,
+                                v["strand"],
+                                0,
+                                attributes,
+                            )
+                        )
+                if i == len(v["ids"]) - 1:
+                    gtfout.write("\n")
+    finally:
+        if output and not hasattr(output, "write"):
+            gtfout.close()
 
 
 def dict2combined_gff_fasta(annotation_dict, fasta_dict, output=False, debug=False, source=False):
@@ -3719,50 +3717,43 @@ def dict2combined_gff_fasta(annotation_dict, fasta_dict, output=False, debug=Fal
     None
     """
     # First write the GFF3 part
+    should_close = False
     if output:
-        if isinstance(output, str):
-            outfile = open(output, "w")
-        else:
+        if hasattr(output, "write"):
             outfile = output
+        elif output.endswith(".gz"):
+            outfile = gzip.open(output, "wt")
+            should_close = True
+        else:
+            outfile = open(output, "w")
+            should_close = True
     else:
         outfile = sys.stdout
 
-    # Write GFF3 header
-    outfile.write("##gff-version 3\n")
+    try:
+        outfile.write("##gff-version 3\n")
+        if fasta_dict:
+            for contig, seq in fasta_dict.items():
+                outfile.write(f"##sequence-region {contig} 1 {len(seq)}\n")
 
-    # Write sequence regions if we have fasta data
-    if fasta_dict:
-        for contig, seq in fasta_dict.items():
-            outfile.write(f"##sequence-region {contig} 1 {len(seq)}\n")
+        gff_buffer = io.StringIO()
+        dict2gff3(annotation_dict, output=gff_buffer, debug=debug, source=source)
+        for line in gff_buffer.getvalue().split("\n"):
+            if line.startswith("##gff-version"):
+                continue
+            if line.strip():
+                outfile.write(line + "\n")
+        gff_buffer.close()
 
-    # Write the annotation data using existing dict2gff3 function
-    # We'll capture the GFF3 output and write it
-    import io
-
-    gff_buffer = io.StringIO()
-    dict2gff3(annotation_dict, output=gff_buffer, debug=debug, source=source)
-    gff_content = gff_buffer.getvalue()
-    gff_buffer.close()
-
-    # Skip the ##gff-version 3 line since we already wrote it
-    gff_lines = gff_content.split("\n")
-    for line in gff_lines:
-        if line.startswith("##gff-version"):
-            continue
-        if line.strip():  # Skip empty lines
-            outfile.write(line + "\n")
-
-    # Write the FASTA section
-    if fasta_dict:
-        outfile.write("##FASTA\n")
-        for contig, seq in fasta_dict.items():
-            outfile.write(f">{contig}\n")
-            # Write sequence in 80-character lines
-            for i in range(0, len(seq), 80):
-                outfile.write(seq[i : i + 80] + "\n")
-
-    if output and isinstance(output, str):
-        outfile.close()
+        if fasta_dict:
+            outfile.write("##FASTA\n")
+            for contig, seq in fasta_dict.items():
+                outfile.write(f">{contig}\n")
+                for i in range(0, len(seq), 80):
+                    outfile.write(seq[i : i + 80] + "\n")
+    finally:
+        if should_close:
+            outfile.close()
 
 
 def dict2gff3alignments(
@@ -3796,42 +3787,38 @@ def dict2gff3alignments(
     sortedGenes = OrderedDict(sGenes)
     # then loop through and write GFF3 format
     if output:
-        if output.endswith(".gz"):
-            copen = gzip.open
-            mopen = "wt"
+        if hasattr(output, "write"):
+            gffout = output
+        elif output.endswith(".gz"):
+            gffout = gzip.open(output, "wt")
         else:
-            copen = open
-            mopen = "w"
-        gffout = copen(output, mopen)
+            gffout = open(output, "w")
     else:
         gffout = sys.stdout
     # set the feature type
     feature_type = "EST_match"
     if alignments == "protein":
         feature_type = "nucleotide_to_protein_match"
-    gffout.write("##gff-version 3\n")
-    # here we want to write each alignment as separate line
-    for k, v in list(sortedGenes.items()):
-        # print(k, v["mRNA"], v["score"], v["target"])
-        if source:
-            new_source = source
-        else:
-            new_source = v["source"]
-        for i in range(0, len(v["mRNA"][0])):
-            gffout.write(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t.\tID={};Target={};\n".format(
-                    v["contig"],
-                    new_source,
-                    feature_type,
-                    v["mRNA"][0][i][0],
-                    v["mRNA"][0][i][1],
-                    v["score"][i],
-                    v["strand"],
-                    k,
-                    v["target"][i],
+    try:
+        gffout.write("##gff-version 3\n")
+        for k, v in list(sortedGenes.items()):
+            new_source = source if source else v["source"]
+            for i in range(0, len(v["mRNA"][0])):
+                gffout.write(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t.\tID={};Target={};\n".format(
+                        v["contig"],
+                        new_source,
+                        feature_type,
+                        v["mRNA"][0][i][0],
+                        v["mRNA"][0][i][1],
+                        v["score"][i],
+                        v["strand"],
+                        k,
+                        v["target"][i],
+                    )
                 )
-            )
-        if newline:
-            gffout.write("\n")
-    if output:
-        gffout.close()
+            if newline:
+                gffout.write("\n")
+    finally:
+        if output and not hasattr(output, "write"):
+            gffout.close()

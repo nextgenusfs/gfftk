@@ -1,4 +1,5 @@
-from .gff import dict2gff3, gff2dict
+from .gff import dict2gff3, gff2dict, is_combined_gff_fasta
+from .utils import check_inputs
 
 
 def sanitize(args):
@@ -13,12 +14,10 @@ def sanitize(args):
     Returns:
         None
     """
+    check_inputs([args.gff3, args.fasta])
     # Handle combined GFF3+FASTA files
     fasta_input = args.fasta
     if not fasta_input:
-        # Check if GFF3 file is a combined file
-        from .gff import is_combined_gff_fasta
-
         if is_combined_gff_fasta(args.gff3):
             fasta_input = None  # Let gff2dict handle the combined file
         else:

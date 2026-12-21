@@ -3,9 +3,11 @@ from collections import OrderedDict
 from natsort import natsorted
 
 from .gff import dict2gff3, gff2dict
+from .utils import check_inputs
 
 
 def rename(args):
+    check_inputs([args.gff3, args.fasta])
     # load into dictionary
     Genes = gff2dict(args.gff3, args.fasta)
 
@@ -22,7 +24,9 @@ def rename(args):
     for k, v in list(sortedGenes.items()):
         locusTag = args.locus_tag + "_" + str(counter).zfill(6)
         renamedGenes[locusTag] = v
-        renamedGenes[locusTag]["gene_synonym"].append(k)
+        syns = renamedGenes[locusTag].setdefault("gene_synonym", [])
+        if k not in syns:
+            syns.append(k)
         newIds = []
         for i in range(0, len(v["ids"])):
             newIds.append("{}-T{}".format(locusTag, i + 1))
