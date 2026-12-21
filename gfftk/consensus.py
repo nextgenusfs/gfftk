@@ -11,7 +11,7 @@ import numpy as np
 from natsort import natsorted
 
 from . import interlap
-from .fasta import FASTA, fastaparser
+from .fasta import fastaparser
 from .gff import gff2dict
 from .log import startLogging, system_info
 from .utils import check_inputs, zopen
@@ -228,9 +228,6 @@ def generate_consensus(
     locus_args = []
     locus_info = []
 
-    # Create a single FASTA object to be shared across all loci
-    fasta_obj = FASTA(fasta)
-
     for contig, obj in data.items():
         for strand in ["+", "-"]:
             for locus in obj[strand]:
@@ -240,20 +237,16 @@ def generate_consensus(
                 # Store locus info for later use
                 locus_info.append((name, contig, strand, locus))
 
-                # Add FASTA object to locus for validation
-                locus_with_fasta = locus.copy()
-                locus_with_fasta["fasta"] = fasta_obj
-
-                # Prepare arguments for best_model
+                # Prepare arguments matching best_model_default signature
                 locus_args.append(
                     (
                         name,
                         contig,
                         strand,
-                        locus_with_fasta,
+                        locus,
+                        debug,
                         WEIGHTS,
                         order,
-                        debug,
                         min_exon,
                         min_intron,
                         max_intron,
@@ -1690,6 +1683,13 @@ def get_loci(annot_dict):
         if info["pseudo"] is True:
             pseudo.append((gene, info))
             continue
+        if (
+            not info.get("protein")
+            or info["protein"][0] is None
+            or not info.get("CDS")
+            or not info["CDS"][0]
+        ):
+            continue
         if info["protein"][0].count("*") > 1:
             pseudo.append((gene, info))
             continue
@@ -1867,7 +1867,7 @@ def add_evidence(loci, evidence, source="proteins"):
                 loci[k]["+"][i][source] = cleaned
         for z, y in enumerate(v["-"]):
             hits2 = list(minus_inter[k].find(y["locus"]))
-            if len(hits) > 0:
+            if len(hits2) > 0:
                 # print(k, '-', x['locus'], z, hits)
                 cleaned = []
                 for h in hits2:
@@ -2719,6 +2719,11 @@ def score_evidence(g_coords, e_coords, weight=2):
     # g_coords is single gene model
     # e_coords is single evidence coordinates
 
+    if not g_coords or not e_coords:
+        return 0
+    g_coords = sorted((tuple(x) for x in g_coords), key=lambda tup: tup[0])
+    e_coords = sorted((tuple(x) for x in e_coords), key=lambda tup: tup[0])
+
     # Calculate total gene model length
     total_gene_length = sum(end - start for start, end in g_coords)
 
@@ -3071,67 +3076,60 @@ def getAED(query, reference):
         AED score between 0 (identical) and 1 (completely different)
     """
 
+    def _merge_intervals(coords):
+        if not coords:
+            return []
+        ordered = sorted((min(int(a), int(b)), max(int(a), int(b))) for a, b in coords)
+        merged = [ordered[0]]
+        for s, e in ordered[1:]:
+            ps, pe = merged[-1]
+            if s <= pe:
+                if e > pe:
+                    merged[-1] = (ps, e)
+            else:
+                merged.append((s, e))
+        return merged
+
     def _length(listTup):
-        len = 0
-        for i in listTup:
-            len += abs(i[0] - i[1])
-        return len
+        total = 0
+        for s, e in listTup:
+            total += e - s
+        return total
 
     # check if identical
     if query == reference:
         return 0.000
-    # make sure sorted
-    rLen = _length(reference)
-    qLen = _length(query)
-    refInterlap = interlap.InterLap(reference)
-    FPbases = 0
-    FNbases = 0
+    if not query or not reference:
+        return 1.00
+
+    q_merged = _merge_intervals(query)
+    r_merged = _merge_intervals(reference)
+    if q_merged == r_merged:
+        return 0.000
+
+    rLen = _length(r_merged)
+    qLen = _length(q_merged)
+    if rLen == 0 or qLen == 0:
+        return 1.00
+
+    # Two-pointer overlap sum (exact, avoids double-counting multi-exon overlaps)
     TPbases = 0
-    refSeen = []
-    refPerfect = []
-    for exon in query:
-        if exon in refInterlap:  # exon overlaps at least partially with reference
-            hit = list(refInterlap.find(exon))
-            for h in hit:
-                refSeen.append(h)
-                # will return array of exon minus hit at each pos
-                diff = np.subtract(exon, h)
-                if diff[0] == 0 and diff[1] == 0:  # then exon is perfect match
-                    TPbases += abs(h[0] - h[1])
-                    refPerfect.append(h)
-                elif diff[0] <= 0 and diff[1] >= 0:  # then query exon covers ref exon
-                    cov = abs(h[0] - h[1])
-                    FPbases += abs(diff[0])
-                    FPbases += abs(diff[1])
-                    TPbases += cov
-                elif diff[0] <= 0 and diff[1] < 0:  # means query partial covers ref
-                    cov = abs(h[0] - exon[1])
-                    FPbases += abs(diff[0])
-                    FNbases += abs(diff[1])
-                    TPbases += cov
-                elif diff[0] > 0 and diff[1] >= 0:  # means query partial covers ref
-                    cov = abs(exon[0] - h[1])
-                    FPbases += abs(diff[1])
-                    FNbases += abs(diff[0])
-                    TPbases += cov
-                elif diff[0] > 0 and diff[1] < 1:
-                    cov = abs(exon[0] - exon[1])
-                    FNbases += abs(diff[1])
-                    FNbases += abs(diff[0])
-                    TPbases += cov
+    qi = 0
+    ri = 0
+    while qi < len(q_merged) and ri < len(r_merged):
+        qs, qe = q_merged[qi]
+        rs, re = r_merged[ri]
+        overlap = min(qe, re) - max(qs, rs)
+        if overlap > 0:
+            TPbases += overlap
+        if qe < re:
+            qi += 1
         else:
-            FPbases += abs(exon[0] - exon[1])
-    # last thing is to double check reference for missed exons
-    for ex in refInterlap:
-        if ex not in refSeen:
-            FNbases += abs(ex[0] - ex[1])
-    # calc AED
-    SN = (rLen - FNbases) / rLen
-    SP = (qLen - FPbases) / qLen
-    try:
-        AED = 1 - ((SN + SP) / 2)
-    except ZeroDivisionError:
-        AED = 1.00
+            ri += 1
+
+    SN = TPbases / rLen
+    SP = TPbases / qLen
+    AED = 1 - ((SN + SP) / 2)
     return AED
 
 
@@ -3257,7 +3255,7 @@ def gff_writer(input, output):
                     t_num = x + 1
                     exon = d["three_prime_utr"][x]
                     outfile.write(
-                        "{}\tGFFtk\tthree_prime_UTR\t{}\t{}\t.\t{}\t.\tID={}.utr5p.{};Parent={}.mrna;\n".format(
+                        "{}\tGFFtk\tthree_prime_UTR\t{}\t{}\t.\t{}\t.\tID={}.utr3p.{};Parent={}.mrna;\n".format(
                             d["contig"],
                             exon[0],
                             exon[1],
