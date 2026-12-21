@@ -4,7 +4,6 @@ import io
 import random
 import re
 import sys
-import uuid
 from collections import OrderedDict
 from urllib.parse import quote, unquote
 
@@ -12,6 +11,117 @@ from natsort import natsorted
 
 from .fasta import RevComp, codon_table, fasta2dict, fasta2headers, getSeqRegions, translate
 from .utils import zopen
+
+
+def _open_input_stream(src):
+    if isinstance(src, (io.BytesIO, io.StringIO)):
+        src.seek(0)
+        return src, False
+    return zopen(src), True
+
+
+def _decode_line(line):
+    if isinstance(line, bytes):
+        return line.decode("utf-8")
+    return line
+
+
+def _parse_gff_attributes(attributes):
+    info = {}
+    for field in attributes.split(";"):
+        field = field.strip()
+        if not field or "=" not in field:
+            continue
+        k, v = field.split("=", 1)
+        info[unquote(k.strip())] = v.strip()
+    return info
+
+
+def _split_unquote(value):
+    if not value:
+        return []
+    return [unquote(part.strip()) for part in value.split(",") if part.strip()]
+
+
+def _parse_gtf_attributes(attributes):
+    info = {}
+    for field in attributes.split(";"):
+        field = field.strip()
+        if not field:
+            continue
+        parts = re.split(r"\s+", field, maxsplit=1)
+        if len(parts) != 2:
+            continue
+        k = unquote(parts[0].strip())
+        v = parts[1].strip()
+        if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+            v = v[1:-1]
+        info[k] = unquote(v)
+    return info
+
+
+def _safe_phase(phase):
+    try:
+        return int(phase)
+    except (ValueError, TypeError):
+        return "?"
+
+
+def _reconcile_stop_codons_for_transcript(g, i, stop_list):
+    cds_list = g["CDS"][i]
+    if not cds_list:
+        return
+    strand = g["strand"]
+    indices = sorted(
+        range(len(cds_list)),
+        key=lambda idx: cds_list[idx],
+        reverse=(strand == "-"),
+    )
+    g["CDS"][i] = [cds_list[idx] for idx in indices]
+    if i < len(g["phase"]) and len(g["phase"][i]) == len(cds_list):
+        g["phase"][i] = [g["phase"][i][idx] for idx in indices]
+    for s_contig, s_strand, s_start, s_end in stop_list:
+        if (
+            s_contig != g["contig"]
+            or s_strand != strand
+            or s_start < 1
+            or not (0 <= s_end - s_start <= 2)
+        ):
+            continue
+        lo, hi = g["CDS"][i][-1]
+        new_block = None
+        if strand == "+":
+            if lo <= s_start and s_end <= hi and s_end == hi:
+                continue
+            elif s_start == hi + 1:
+                new_block = (lo, s_end)
+        elif strand == "-":
+            if lo <= s_start and s_end <= hi and s_start == lo:
+                continue
+            elif s_end + 1 == lo:
+                new_block = (s_start, hi)
+        if new_block is not None:
+            g["CDS"][i][-1] = new_block
+            if i < len(g["mRNA"]):
+                matched = False
+                for ex_idx, (ex_s, ex_e) in enumerate(g["mRNA"][i]):
+                    if strand == "+" and ex_e == hi:
+                        g["mRNA"][i][ex_idx] = (ex_s, new_block[1])
+                        matched = True
+                        break
+                    elif strand == "-" and ex_s == lo:
+                        g["mRNA"][i][ex_idx] = (new_block[0], ex_e)
+                        matched = True
+                        break
+                if not matched and not g["mRNA"][i]:
+                    g["mRNA"][i] = list(g["CDS"][i])
+            if g.get("location") is not None:
+                g["location"] = (
+                    min(g["location"][0], new_block[0]),
+                    max(g["location"][1], new_block[1]),
+                )
+            else:
+                g["location"] = new_block
 
 
 def is_combined_gff_fasta(filename):
@@ -27,21 +137,18 @@ def is_combined_gff_fasta(filename):
     bool
         True if file contains ##FASTA directive, False otherwise
     """
-    if isinstance(filename, io.BytesIO):
-        filename.seek(0)
-        infile = filename
-    else:
-        infile = zopen(filename)
+    infile, should_close = _open_input_stream(filename)
 
     try:
         for line in infile:
+            line = _decode_line(line)
             if line.startswith("##FASTA"):
                 return True
             # Stop checking after we see the first FASTA header or too many lines
             if line.startswith(">") or line.count("\n") > 10000:
                 break
     finally:
-        if not isinstance(filename, (io.BytesIO, io.StringIO)):
+        if should_close:
             infile.close()
 
     return False
@@ -64,14 +171,11 @@ def split_combined_gff_fasta(filename):
     fasta_lines = []
     in_fasta_section = False
 
-    if isinstance(filename, io.BytesIO):
-        filename.seek(0)
-        infile = filename
-    else:
-        infile = zopen(filename)
+    infile, should_close = _open_input_stream(filename)
 
     try:
         for line in infile:
+            line = _decode_line(line)
             if line.startswith("##FASTA"):
                 in_fasta_section = True
                 continue
@@ -81,7 +185,7 @@ def split_combined_gff_fasta(filename):
             else:
                 gff_lines.append(line)
     finally:
-        if not isinstance(filename, (io.BytesIO, io.StringIO)):
+        if should_close:
             infile.close()
 
     # Create file-like objects from the content
@@ -167,19 +271,20 @@ def _process_introns_to_exons(Genes, introns_by_parent, idParent, mrna_coordinat
         # Find the transcript index for this parent_id
         try:
             transcript_idx = Genes[gene_id]["ids"].index(parent_id)
-            # Safety check for reasonable transcript index bounds
-            if transcript_idx < 0 or transcript_idx > 100:  # Reasonable upper bound
-                continue
         except (ValueError, KeyError):
+            continue
+
+        # Skip overwriting if explicit multi-exon coordinates already exist
+        if (
+            transcript_idx < len(Genes[gene_id].get("mRNA", []))
+            and len(Genes[gene_id]["mRNA"][transcript_idx]) > 1
+        ):
             continue
 
         # Get the mRNA boundaries - we need to find the mRNA feature coordinates
         # For now, we'll calculate from the intron coordinates
         if not intron_coords:
             continue
-
-        # Sort introns by start position
-        intron_coords.sort(key=lambda x: x[0])
 
         # We need to find the actual mRNA boundaries
         # Priority order: mRNA features > existing exon coordinates > gene boundaries
@@ -206,68 +311,50 @@ def _process_introns_to_exons(Genes, introns_by_parent, idParent, mrna_coordinat
             continue
 
         # Generate exon coordinates by excluding intron regions
-        exon_coords = []
-        current_pos = transcript_start
-
-        for intron_start, intron_end in intron_coords:
-            # Add exon before this intron (if there's space)
-            if current_pos < intron_start:
-                exon_coords.append((current_pos, intron_start - 1))
-            # Move past this intron
-            current_pos = intron_end + 1
-
-        # Add final exon after last intron (if there's space)
-        if current_pos <= transcript_end:
-            exon_coords.append((current_pos, transcript_end))
+        exon_coords = _subtract_introns_from_region(
+            (transcript_start, transcript_end), intron_coords
+        )
 
         # Store the calculated exon coordinates in the mRNA field
         # Ensure mRNA list exists and is properly sized
         if "mRNA" not in Genes[gene_id]:
             Genes[gene_id]["mRNA"] = []
 
-        # Safely extend the mRNA list to accommodate this transcript index
-        # Use direct extension instead of while loop to avoid infinite loops
-        if transcript_idx >= 0 and transcript_idx < 100:  # Reasonable bounds check
-            # Extend list directly to required size
-            required_size = transcript_idx + 1
-            current_size = len(Genes[gene_id]["mRNA"])
-            if current_size < required_size:
-                # Extend with empty lists
-                Genes[gene_id]["mRNA"].extend([[] for _ in range(required_size - current_size)])
+        required_size = transcript_idx + 1
+        current_size = len(Genes[gene_id]["mRNA"])
+        if current_size < required_size:
+            Genes[gene_id]["mRNA"].extend([[] for _ in range(required_size - current_size)])
 
-            # Set the mRNA coordinates with calculated exons
-            Genes[gene_id]["mRNA"][transcript_idx] = exon_coords
+        Genes[gene_id]["mRNA"][transcript_idx] = exon_coords
 
 
 def _handle_mrna_without_exons(Genes, mrna_coordinates):
     """Handle SGD-style mRNA features without explicit exon features.
 
     For genes where mRNA coordinates are empty (no exon features were found),
-    but we have mRNA transcript information, use the stored mRNA feature boundaries
-    as single-exon coordinates.
-
-    This addresses SGD format where mRNA features exist but no explicit exon features.
-
-    Parameters
-    ----------
-    Genes : dict
-        The genes dictionary to process
-    mrna_coordinates : dict
-        Dictionary mapping transcript IDs to their mRNA feature coordinates
+    preserve multi-exon CDS structure (extending outer boundaries to mRNA
+    coordinates when available so flanking UTRs are kept), otherwise use stored
+    mRNA feature boundaries or gene location.
     """
     for gene_id, gene_data in Genes.items():
-        # Check each transcript in this gene
+        cds_lists = gene_data.get("CDS", [])
         for i, transcript_coords in enumerate(gene_data.get("mRNA", [])):
-            # If mRNA coordinates are empty but we have transcript IDs
             if not transcript_coords and i < len(gene_data.get("ids", [])):
                 transcript_id = gene_data["ids"][i]
+                has_cds = i < len(cds_lists) and bool(cds_lists[i])
 
-                # Use stored mRNA feature coordinates if available
                 if transcript_id in mrna_coordinates:
                     mrna_start, mrna_end = mrna_coordinates[transcript_id]
-                    gene_data["mRNA"][i] = [(mrna_start, mrna_end)]
+                    if has_cds and len(cds_lists[i]) > 1:
+                        exons = sorted(cds_lists[i], key=lambda c: c[0])
+                        exons[0] = (min(exons[0][0], mrna_start), exons[0][1])
+                        exons[-1] = (exons[-1][0], max(exons[-1][1], mrna_end))
+                        gene_data["mRNA"][i] = exons
+                    else:
+                        gene_data["mRNA"][i] = [(mrna_start, mrna_end)]
+                elif has_cds:
+                    gene_data["mRNA"][i] = list(cds_lists[i])
                 else:
-                    # Fallback to gene location
                     gene_start, gene_end = gene_data.get("location", (0, 0))
                     if gene_start and gene_end:
                         gene_data["mRNA"][i] = [(gene_start, gene_end)]
@@ -313,7 +400,7 @@ def _subtract_introns_from_region(region, introns):
             exonic_parts.append((current_pos, intron_start - 1))
 
         # Move past this intron
-        current_pos = intron_end + 1
+        current_pos = max(current_pos, intron_end + 1)
 
     # Add final exonic part after last intron
     if current_pos <= region_end:
@@ -463,11 +550,7 @@ def _process_deferred_cds(Genes, deferred_cds, idParent):
                         i = Genes[GeneFeature]["ids"].index(p)
                         Genes[GeneFeature]["CDS"][i].append((start, end))
                         # Add phase
-                        try:
-                            phase_val = int(phase)
-                        except (ValueError, TypeError):
-                            phase_val = 0
-                        Genes[GeneFeature]["phase"][i].append(phase_val)
+                        Genes[GeneFeature]["phase"][i].append(_safe_phase(phase))
 
                         # UTR calculation moved to after mRNA coordinate handling
 
@@ -616,468 +699,425 @@ def _gff_default_parser(gff, fasta, Genes):
     # Collect CDS features for deferred processing (SGD feature order issue)
     deferred_cds = []  # [(line_data, info), ...]
     SeqRecords = fasta2headers(fasta)
-    if isinstance(gff, (io.BytesIO, io.StringIO)):
-        gff.seek(0)
-        infile = gff
-    else:
-        infile = zopen(gff)
-    for line in infile:
-        if line.startswith("\n") or line.startswith("#"):
-            errors["comments"].append(line)
-            continue
-        line = line.rstrip()
-        # skip lines that aren't 9 columns
-        if not line.count("\t") == 8:
-            errors["columns"].append(line)
-            continue
-        (
-            contig,
-            source,
-            feature,
-            start,
-            end,
-            score,
-            strand,
-            phase,
-            attributes,
-        ) = line.split("\t")
-        if feature not in [
-            "gene",
-            "mRNA",
-            "transcript",
-            "exon",
-            "CDS",
-            "tRNA",
-            "ncRNA",
-            "snoRNA",
-            "snRNA",
-            "rRNA",
-            "tmRNA",
-            "pseudogene",
-            "five_prime_UTR",
-            "five_prime_utr",
-            "five_prime_UTR_intron",
-            "three_prime_UTR",
-            "three_prime_utr",
-            "three_prime_UTR_intron",
-            "intron",
-            "noncoding_exon",
-            "pseudogenic_exon",
-        ]:
-            continue
-
-        if contig not in SeqRecords:
-            errors["contig_name"].append(line)
-            continue
-        attributes = unquote(attributes)
-        source = unquote(source)
-        feature = unquote(feature)
-        start = int(start)
-        end = int(end)
-        ID = None
-        Parent = None
-        Name = None
-        Product = None
-        GeneFeature = None
-        gbkey = None
-        info = {}
-        for field in attributes.split(";"):
-            try:
-                k, v = field.split("=", 1)
-                info[k] = v.strip()
-            except (IndexError, ValueError):
-                pass
-        # now can lookup in info dict for values
-        ID = info.get("ID", None)
-        Parent = info.get("Parent", None)
-        Name = info.get("Name", None)
-        if "DBxref" in info:
-            DBxref = info.get("DBxref", None)
-        elif "Dbxref" in info:
-            DBxref = info.get("Dbxref", None)
-        elif "dbxref" in info:
-            DBxref = info.get("dbxref", None)
-        else:
-            DBxref = None
-        if DBxref:
-            if "," in DBxref:
-                DBxref = DBxref.split(",")
-            else:
-                DBxref = [DBxref]
-        else:
-            DBxref = []
-        GO = info.get("Ontology_term", None)
-        if GO:
-            if "," in GO:
-                GO = GO.split(",")
-            else:
-                GO = [GO]
-        else:
-            GO = []
-        ECnum = info.get("EC_number", None)
-        if ECnum:
-            if "," in ECnum:
-                ECnum = ECnum.split(",")
-            else:
-                ECnum = [ECnum]
-        else:
-            ECnum = []
-        Note = info.get("Note", None)
-        if not Note and "note" in info:
-            Note = info.get("note")
-        if Note:
-            if "," in Note:
-                Note = Note.split(",")
-            else:
-                Note = [Note]
-        else:
-            Note = []
-        Product = info.get("Product", None)
-        if not Product and "product" in info:
-            Product = info.get("product")
-        if not Product and "description" in info:
-            Product = info.get("description")
-        synonyms = info.get("Alias", None)
-        if not synonyms and "gene_synonym" in info:
-            synonyms = info.get("gene_synonym")
-        if synonyms:
-            if "," in synonyms:
-                synonyms = synonyms.split(",")
-            else:
-                synonyms = [synonyms]
-        else:
-            synonyms = []
-        gbkey = info.get("gbkey", None)
-        # for error reporting capture unparsed keys
-        for attr, value in info.items():
-            if attr not in [
-                "ID",
-                "Parent",
-                "Name",
-                "DBxref",
-                "Dbxref",
-                "dbxref",
-                "Ontology_term",
-                "EC_number",
-                "Note",
-                "note",
-                "Product",
-                "product",
-                "description",
-                "Alias",
-                "gbkey",
-                "gene_synonym",
-            ]:
-                if attr not in errors["unparsed_attributes"]:
-                    errors["unparsed_attributes"].append(attr)
-        # now we can do add to dictionary these parsed values
-        # genbank gff files are incorrect for tRNA so check if gbkey exists and make up gene on the fly
-        if feature in [
-            "gene",
-            "pseudogene",
-            "ncRNA_gene",
-            "rRNA_gene",
-            "snoRNA_gene",
-            "snRNA_gene",
-            "telomerase_RNA_gene",
-            "transposable_element_gene",
-            "tRNA_gene",
-        ]:
-            if ID not in Genes:
-                if feature == "pseudogene":
-                    pseudoFlag = True
-                else:
-                    pseudoFlag = False
-                Genes[ID] = {
-                    "name": Name,
-                    "type": [],
-                    "transcript": [],
-                    "cds_transcript": [],
-                    "protein": [],
-                    "5UTR": [],
-                    "3UTR": [],
-                    "gene_synonym": synonyms,
-                    "codon_start": [],
-                    "ids": [],
-                    "CDS": [],
-                    "mRNA": [],
-                    "strand": strand,
-                    "EC_number": [],
-                    "location": (start, end),
-                    "contig": contig,
-                    "product": [],
-                    "source": source,
-                    "phase": [],
-                    "db_xref": [],
-                    "go_terms": [],
-                    "note": [],
-                    "partialStart": [],
-                    "partialStop": [],
-                    "pseudo": pseudoFlag,
-                }
-            else:
-                if start < Genes[ID]["location"][0]:
-                    Genes[ID]["location"] = (start, Genes[ID]["location"][1])
-                if end > Genes[ID]["location"][1]:
-                    Genes[ID]["location"] = (Genes[ID]["location"][0], end)
-            # Store gene attributes for SGD validation
-            gene_attributes[ID] = info
-        else:
-            if not Parent:
-                errors["no_parent"].append(line)
+    infile, should_close = _open_input_stream(gff)
+    try:
+        for line in infile:
+            line = _decode_line(line)
+            if line.startswith("##FASTA"):
+                break
+            if line.startswith("\n") or line.startswith("\r\n") or line.startswith("#"):
                 continue
-            if feature in [
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            # skip lines that aren't 9 columns
+            if not line.count("\t") == 8:
+                errors["columns"].append(line)
+                continue
+            (
+                contig,
+                source,
+                feature,
+                start,
+                end,
+                score,
+                strand,
+                phase,
+                attributes,
+            ) = line.split("\t")
+            source = unquote(source)
+            feature = unquote(feature)
+            if feature not in [
+                "gene",
+                "pseudogene",
+                "ncRNA_gene",
+                "rRNA_gene",
+                "snoRNA_gene",
+                "snRNA_gene",
+                "telomerase_RNA_gene",
+                "transposable_element_gene",
+                "tRNA_gene",
                 "mRNA",
                 "transcript",
+                "exon",
+                "CDS",
                 "tRNA",
                 "ncRNA",
-                "rRNA",
-                "snRNA",
                 "snoRNA",
+                "snRNA",
+                "rRNA",
                 "tmRNA",
                 "telomerase_RNA",
+                "five_prime_UTR",
+                "five_prime_utr",
+                "five_prime_UTR_intron",
+                "three_prime_UTR",
+                "three_prime_utr",
+                "three_prime_UTR_intron",
+                "intron",
+                "noncoding_exon",
+                "pseudogenic_exon",
             ]:
-                # required that we have an ID here, else it not parsable
-                if not ID:
-                    if Name:
-                        ID = Name
+                continue
+
+            if contig not in SeqRecords:
+                errors["contig_name"].append(line)
+                continue
+            start = int(start)
+            end = int(end)
+            ID = None
+            Parent = None
+            Name = None
+            Product = None
+            GeneFeature = None
+            gbkey = None
+            info = _parse_gff_attributes(attributes)
+            # now can lookup in info dict for values
+            ID = unquote(info["ID"]) if "ID" in info else None
+            Parent = info.get("Parent", None)
+            Name = unquote(info["Name"]) if "Name" in info else None
+            if "DBxref" in info:
+                DBxref = info.get("DBxref", None)
+            elif "Dbxref" in info:
+                DBxref = info.get("Dbxref", None)
+            elif "dbxref" in info:
+                DBxref = info.get("dbxref", None)
+            else:
+                DBxref = None
+            DBxref = _split_unquote(DBxref)
+            GO = _split_unquote(info.get("Ontology_term", None))
+            ECnum = _split_unquote(info.get("EC_number", None))
+            raw_note = info.get("Note", None)
+            if not raw_note and "note" in info:
+                raw_note = info.get("note")
+            Note = _split_unquote(raw_note)
+            raw_prod = info.get("Product", None)
+            if not raw_prod and "product" in info:
+                raw_prod = info.get("product")
+            if not raw_prod and "description" in info:
+                raw_prod = info.get("description")
+            Product = unquote(raw_prod) if raw_prod else None
+            raw_syn = info.get("Alias", None)
+            if not raw_syn and "gene_synonym" in info:
+                raw_syn = info.get("gene_synonym")
+            synonyms = _split_unquote(raw_syn)
+            gbkey = unquote(info["gbkey"]) if "gbkey" in info else None
+            # for error reporting capture unparsed keys
+            for attr, value in info.items():
+                if attr not in [
+                    "ID",
+                    "Parent",
+                    "Name",
+                    "DBxref",
+                    "Dbxref",
+                    "dbxref",
+                    "Ontology_term",
+                    "EC_number",
+                    "Note",
+                    "note",
+                    "Product",
+                    "product",
+                    "description",
+                    "Alias",
+                    "gbkey",
+                    "gene_synonym",
+                ]:
+                    if attr not in errors["unparsed_attributes"]:
+                        errors["unparsed_attributes"].append(attr)
+            # now we can do add to dictionary these parsed values
+            # genbank gff files are incorrect for tRNA so check if gbkey exists and make up gene on the fly
+            if feature in [
+                "gene",
+                "pseudogene",
+                "ncRNA_gene",
+                "rRNA_gene",
+                "snoRNA_gene",
+                "snRNA_gene",
+                "telomerase_RNA_gene",
+                "transposable_element_gene",
+                "tRNA_gene",
+            ]:
+                if ID not in Genes:
+                    if feature == "pseudogene":
+                        pseudoFlag = True
                     else:
-                        errors["no_id"].append(line)
-                        continue
-                if gbkey and gbkey == "misc_RNA":
-                    feature = "ncRNA"
-                if not Product:
-                    if feature in ["mRNA", "transcript"]:
-                        Product = "hypothetical protein"
-                if Parent not in Genes:
-                    Genes[Parent] = {
+                        pseudoFlag = False
+                    Genes[ID] = {
                         "name": Name,
-                        "type": [feature],
+                        "type": [],
                         "transcript": [],
                         "cds_transcript": [],
                         "protein": [],
-                        "5UTR": [[]],
-                        "3UTR": [[]],
-                        "codon_start": [[]],
-                        "ids": [ID],
-                        "CDS": [[]],
-                        "mRNA": [[]],
+                        "5UTR": [],
+                        "3UTR": [],
+                        "gene_synonym": synonyms,
+                        "codon_start": [],
+                        "ids": [],
+                        "CDS": [],
+                        "mRNA": [],
                         "strand": strand,
+                        "EC_number": [],
                         "location": (start, end),
                         "contig": contig,
-                        "product": [Product],
+                        "product": [],
                         "source": source,
-                        "phase": [[]],
-                        "gene_synonym": synonyms,
-                        "db_xref": [DBxref],
-                        "go_terms": [GO],
-                        "EC_number": [ECnum],
-                        "note": [Note],
-                        "partialStart": [False],
-                        "partialStop": [False],
-                        "pseudo": False,
+                        "phase": [],
+                        "db_xref": [],
+                        "go_terms": [],
+                        "note": [],
+                        "partialStart": [],
+                        "partialStop": [],
+                        "pseudo": pseudoFlag,
                     }
                 else:
-                    Genes[Parent]["ids"].append(ID)
-                    Genes[Parent]["mRNA"].append([])
-                    Genes[Parent]["CDS"].append([])
-                    Genes[Parent]["phase"].append([])
-                    Genes[Parent]["5UTR"].append([])
-                    Genes[Parent]["3UTR"].append([])
-                    Genes[Parent]["codon_start"].append([])
-                    Genes[Parent]["partialStart"].append(False)
-                    Genes[Parent]["partialStop"].append(False)
-                    Genes[Parent]["product"].append(Product)
-                    Genes[Parent]["db_xref"].append(DBxref)
-                    Genes[Parent]["EC_number"].append(ECnum)
-                    Genes[Parent]["gene_synonym"] += synonyms
-                    Genes[Parent]["go_terms"].append(GO)
-                    Genes[Parent]["note"].append(Note)
-                    Genes[Parent]["type"].append(feature)
-                    # double check mRNA features are contained in gene coordinates
-                    if start < Genes[Parent]["location"][0]:
-                        Genes[Parent]["location"] = (
-                            start,
-                            Genes[Parent]["location"][1],
-                        )
-                    if end > Genes[Parent]["location"][1]:
-                        Genes[Parent]["location"] = (
-                            Genes[Parent]["location"][0],
-                            end,
-                        )
-                if ID not in idParent:
-                    idParent[ID] = Parent
-                # Store mRNA feature coordinates for SGD-style parsing
-                mrna_coordinates[ID] = (start, end)
-            # treat exon features (including non-standard exon types)
-            elif feature in ["exon", "noncoding_exon", "pseudogenic_exon"]:
-                if "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
-                        GeneFeature = idParent.get(p)
-                    if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[]],
-                                "3UTR": [[]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [],
-                                "mRNA": [[(start, end)]],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[]],
-                                "db_xref": [],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": synonyms,
-                            }
+                    if start < Genes[ID]["location"][0]:
+                        Genes[ID]["location"] = (start, Genes[ID]["location"][1])
+                    if end > Genes[ID]["location"][1]:
+                        Genes[ID]["location"] = (Genes[ID]["location"][0], end)
+                # Store gene attributes for SGD validation
+                gene_attributes[ID] = info
+            else:
+                if not Parent:
+                    errors["no_parent"].append(line)
+                    continue
+                if feature in [
+                    "mRNA",
+                    "transcript",
+                    "tRNA",
+                    "ncRNA",
+                    "rRNA",
+                    "snRNA",
+                    "snoRNA",
+                    "tmRNA",
+                    "telomerase_RNA",
+                ]:
+                    Parent = unquote(Parent)
+                    # required that we have an ID here, else it not parsable
+                    if not ID:
+                        if Name:
+                            ID = Name
                         else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["mRNA"][i].append((start, end))
-            # treat codings sequence features
-            elif feature == "CDS":
-                # Defer CDS processing to handle SGD feature order issues
-                # where CDS features appear before their parent mRNA features
-                deferred_cds.append(
-                    {
-                        "contig": contig,
-                        "source": source,
-                        "feature": feature,
-                        "start": start,
-                        "end": end,
-                        "strand": strand,
-                        "phase": phase,
-                        "Parent": Parent,
-                        "Name": Name,
-                        "info": info,
-                    }
-                )
-                continue
-            # treat 5' UTRs
-            elif feature == "five_prime_UTR" or feature == "five_prime_utr":
-                if "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
-                        GeneFeature = idParent.get(p)
-                    if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[(start, end)]],
-                                "3UTR": [[]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [],
-                                "mRNA": [[(start, end)]],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[]],
-                                "db_xref": [],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": synonyms,
-                            }
-                        else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["5UTR"][i].append((start, end))
-            # treat 3' UTR
-            elif feature == "three_prime_UTR" or feature == "three_prime_utr":
-                if "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
-                        GeneFeature = idParent.get(p)
-                    if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[]],
-                                "3UTR": [[(start, end)]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [],
-                                "mRNA": [[(start, end)]],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[]],
-                                "db_xref": [],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": synonyms,
-                            }
-                        else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["3UTR"][i].append((start, end))
-            # handle intron features - collect them for later processing
-            elif feature == "intron":
-                if Parent:
-                    # Handle multiple parents (comma-separated)
-                    parents = Parent.split(",") if "," in Parent else [Parent]
+                            errors["no_id"].append(line)
+                            continue
+                    if gbkey and gbkey == "misc_RNA":
+                        feature = "ncRNA"
+                    if not Product:
+                        if feature in ["mRNA", "transcript"]:
+                            Product = "hypothetical protein"
+                    if Parent not in Genes:
+                        Genes[Parent] = {
+                            "name": Name,
+                            "type": [feature],
+                            "transcript": [],
+                            "cds_transcript": [],
+                            "protein": [],
+                            "5UTR": [[]],
+                            "3UTR": [[]],
+                            "codon_start": [[]],
+                            "ids": [ID],
+                            "CDS": [[]],
+                            "mRNA": [[]],
+                            "strand": strand,
+                            "location": (start, end),
+                            "contig": contig,
+                            "product": [Product],
+                            "source": source,
+                            "phase": [[]],
+                            "gene_synonym": synonyms,
+                            "db_xref": [DBxref],
+                            "go_terms": [GO],
+                            "EC_number": [ECnum],
+                            "note": [Note],
+                            "partialStart": [False],
+                            "partialStop": [False],
+                            "pseudo": False,
+                        }
+                    else:
+                        Genes[Parent]["ids"].append(ID)
+                        Genes[Parent]["mRNA"].append([])
+                        Genes[Parent]["CDS"].append([])
+                        Genes[Parent]["phase"].append([])
+                        Genes[Parent]["5UTR"].append([])
+                        Genes[Parent]["3UTR"].append([])
+                        Genes[Parent]["codon_start"].append([])
+                        Genes[Parent]["partialStart"].append(False)
+                        Genes[Parent]["partialStop"].append(False)
+                        Genes[Parent]["product"].append(Product)
+                        Genes[Parent]["db_xref"].append(DBxref)
+                        Genes[Parent]["EC_number"].append(ECnum)
+                        Genes[Parent]["gene_synonym"] += synonyms
+                        Genes[Parent]["go_terms"].append(GO)
+                        Genes[Parent]["note"].append(Note)
+                        Genes[Parent]["type"].append(feature)
+                        # double check mRNA features are contained in gene coordinates
+                        if start < Genes[Parent]["location"][0]:
+                            Genes[Parent]["location"] = (
+                                start,
+                                Genes[Parent]["location"][1],
+                            )
+                        if end > Genes[Parent]["location"][1]:
+                            Genes[Parent]["location"] = (
+                                Genes[Parent]["location"][0],
+                                end,
+                            )
+                    if ID not in idParent:
+                        idParent[ID] = Parent
+                    # Store mRNA feature coordinates for SGD-style parsing
+                    mrna_coordinates[ID] = (start, end)
+                # treat exon features (including non-standard exon types)
+                elif feature in ["exon", "noncoding_exon", "pseudogenic_exon"]:
+                    parents = _split_unquote(Parent)
                     for p in parents:
-                        p = p.strip()
-                        if p not in introns_by_parent:
-                            introns_by_parent[p] = []
-                        introns_by_parent[p].append((start, end))
-            # handle UTR intron features - collect them for UTR calculation
-            elif feature in ["five_prime_UTR_intron", "three_prime_UTR_intron"]:
-                if Parent:
-                    # Handle multiple parents (comma-separated)
-                    parents = Parent.split(",") if "," in Parent else [Parent]
+                        GeneFeature = idParent.get(p)
+                        if GeneFeature:
+                            if GeneFeature not in Genes:
+                                Genes[GeneFeature] = {
+                                    "name": Name,
+                                    "type": [],
+                                    "transcript": [],
+                                    "cds_transcript": [],
+                                    "protein": [],
+                                    "5UTR": [[]],
+                                    "3UTR": [[]],
+                                    "codon_start": [[]],
+                                    "ids": [p],
+                                    "CDS": [],
+                                    "mRNA": [[(start, end)]],
+                                    "strand": strand,
+                                    "location": None,
+                                    "contig": contig,
+                                    "product": [],
+                                    "source": source,
+                                    "phase": [[]],
+                                    "db_xref": [],
+                                    "go_terms": [],
+                                    "EC_number": [],
+                                    "note": [],
+                                    "partialStart": [False],
+                                    "partialStop": [False],
+                                    "pseudo": False,
+                                    "gene_synonym": synonyms,
+                                }
+                            else:
+                                # determine which transcript this is get index from id
+                                i = Genes[GeneFeature]["ids"].index(p)
+                                Genes[GeneFeature]["mRNA"][i].append((start, end))
+                # treat codings sequence features
+                elif feature == "CDS":
+                    # Defer CDS processing to handle SGD feature order issues
+                    # where CDS features appear before their parent mRNA features
+                    deferred_cds.append(
+                        {
+                            "contig": contig,
+                            "source": source,
+                            "feature": feature,
+                            "start": start,
+                            "end": end,
+                            "strand": strand,
+                            "phase": phase,
+                            "Parent": ",".join(_split_unquote(Parent)),
+                            "Name": Name,
+                            "info": info,
+                        }
+                    )
+                    continue
+                # treat 5' UTRs
+                elif feature == "five_prime_UTR" or feature == "five_prime_utr":
+                    parents = _split_unquote(Parent)
                     for p in parents:
-                        p = p.strip()
-                        if p not in utr_introns_by_parent:
-                            utr_introns_by_parent[p] = {"5utr": [], "3utr": []}
+                        GeneFeature = idParent.get(p)
+                        if GeneFeature:
+                            if GeneFeature not in Genes:
+                                Genes[GeneFeature] = {
+                                    "name": Name,
+                                    "type": [],
+                                    "transcript": [],
+                                    "cds_transcript": [],
+                                    "protein": [],
+                                    "5UTR": [[(start, end)]],
+                                    "3UTR": [[]],
+                                    "codon_start": [[]],
+                                    "ids": [p],
+                                    "CDS": [],
+                                    "mRNA": [[(start, end)]],
+                                    "strand": strand,
+                                    "location": None,
+                                    "contig": contig,
+                                    "product": [],
+                                    "source": source,
+                                    "phase": [[]],
+                                    "db_xref": [],
+                                    "go_terms": [],
+                                    "EC_number": [],
+                                    "note": [],
+                                    "partialStart": [False],
+                                    "partialStop": [False],
+                                    "pseudo": False,
+                                    "gene_synonym": synonyms,
+                                }
+                            else:
+                                # determine which transcript this is get index from id
+                                i = Genes[GeneFeature]["ids"].index(p)
+                                Genes[GeneFeature]["5UTR"][i].append((start, end))
+                # treat 3' UTR
+                elif feature == "three_prime_UTR" or feature == "three_prime_utr":
+                    parents = _split_unquote(Parent)
+                    for p in parents:
+                        GeneFeature = idParent.get(p)
+                        if GeneFeature:
+                            if GeneFeature not in Genes:
+                                Genes[GeneFeature] = {
+                                    "name": Name,
+                                    "type": [],
+                                    "transcript": [],
+                                    "cds_transcript": [],
+                                    "protein": [],
+                                    "5UTR": [[]],
+                                    "3UTR": [[(start, end)]],
+                                    "codon_start": [[]],
+                                    "ids": [p],
+                                    "CDS": [],
+                                    "mRNA": [[(start, end)]],
+                                    "strand": strand,
+                                    "location": None,
+                                    "contig": contig,
+                                    "product": [],
+                                    "source": source,
+                                    "phase": [[]],
+                                    "db_xref": [],
+                                    "go_terms": [],
+                                    "EC_number": [],
+                                    "note": [],
+                                    "partialStart": [False],
+                                    "partialStop": [False],
+                                    "pseudo": False,
+                                    "gene_synonym": synonyms,
+                                }
+                            else:
+                                # determine which transcript this is get index from id
+                                i = Genes[GeneFeature]["ids"].index(p)
+                                Genes[GeneFeature]["3UTR"][i].append((start, end))
+                # handle intron features - collect them for later processing
+                elif feature == "intron":
+                    if Parent:
+                        for p in _split_unquote(Parent):
+                            if p not in introns_by_parent:
+                                introns_by_parent[p] = []
+                            introns_by_parent[p].append((start, end))
+                # handle UTR intron features - collect them for UTR calculation
+                elif feature in ["five_prime_UTR_intron", "three_prime_UTR_intron"]:
+                    if Parent:
+                        for p in _split_unquote(Parent):
+                            if p not in utr_introns_by_parent:
+                                utr_introns_by_parent[p] = {"5utr": [], "3utr": []}
 
-                        if feature == "five_prime_UTR_intron":
-                            utr_introns_by_parent[p]["5utr"].append((start, end))
-                        elif feature == "three_prime_UTR_intron":
-                            utr_introns_by_parent[p]["3utr"].append((start, end))
+                            if feature == "five_prime_UTR_intron":
+                                utr_introns_by_parent[p]["5utr"].append((start, end))
+                            elif feature == "three_prime_UTR_intron":
+                                utr_introns_by_parent[p]["3utr"].append((start, end))
+    finally:
+        if should_close:
+            infile.close()
 
     # Process introns to generate exon coordinates
     _process_introns_to_exons(Genes, introns_by_parent, idParent, mrna_coordinates)
@@ -1102,8 +1142,6 @@ def _gff_default_parser(gff, fasta, Genes):
     # SGD-specific validation and correction using so_term_name
     _validate_sgd_gene_models(Genes, gene_attributes)
 
-    if not isinstance(gff, (io.BytesIO, io.StringIO)):
-        infile.close()
     return Genes, errors
 
 
@@ -1123,138 +1161,136 @@ def _gff_miniprot_parser(gff, fasta, Genes):
     parsed_ids = []
     parsed_id_set = set()
     stop_codons = {}
-    if isinstance(gff, io.BytesIO):
-        gff.seek(0)
-        infile = gff
-    else:
-        infile = zopen(gff)
-    for line in infile:
-        if line.startswith("\n") or line.startswith("#"):
-            errors["comments"].append(line)
-            continue
-        line = line.rstrip()
-        # skip lines that aren't 9 columns
-        if not line.count("\t") == 8:
-            errors["columns"].append(line)
-            continue
-        (
-            contig,
-            source,
-            feature,
-            start,
-            end,
-            score,
-            strand,
-            phase,
-            attributes,
-        ) = line.split("\t")
-        if feature not in [
-            "mRNA",
-            "CDS",
-            "stop_codon",
-        ]:
-            continue
-        if contig not in SeqRecords:
-            errors["contig_name"].append(line)
-            continue
-        attributes = unquote(attributes)
-        source = unquote(source)
-        feature = unquote(feature)
-        start = int(start)
-        end = int(end)
-        ID = None
-        Name = None
-        info = {}
-        for field in attributes.split(";"):
-            try:
-                k, v = field.split("=", 1)
-                info[k] = v.strip()
-            except (IndexError, ValueError):
-                pass
-        # now can lookup in info dict for values
-        ID = info.get("ID", None)
-        Parent = info.get("Parent", None)
-        Target = info.get("Target", None)
-        Identity = info.get("Identity", None)
-        Positive = info.get("Positive", None)
-        Rank = info.get("Rank", None)
-        if Target:
-            Name = Target.split()[0]
-        # for error reporting capture unparsed keys
-        for attr, value in info.items():
-            if attr not in ["ID", "Parent", "Identity", "Rank", "Positive", "Target"]:
-                if attr not in errors["unparsed_attributes"]:
-                    errors["unparsed_attributes"].append(attr)
-        # now we can do add to dictionary these parsed values
-        # genbank gff files are incorrect for tRNA so check if gbkey exists and make up gene on the fly
-        if feature in ["mRNA"]:
-            if ID not in Genes:
-                if ID not in parsed_id_set:
-                    parsed_ids.append(ID)
-                    parsed_id_set.add(ID)
-                Genes[ID] = {
-                    "name": Name,
-                    "type": ["mRNA"],
-                    "transcript": [],
-                    "cds_transcript": [],
-                    "protein": [],
-                    "5UTR": [[]],
-                    "3UTR": [[]],
-                    "gene_synonym": [],
-                    "codon_start": [],
-                    "ids": [ID],
-                    "CDS": [[]],
-                    "mRNA": [[]],
-                    "strand": strand,
-                    "EC_number": [[]],
-                    "location": (start, end),
-                    "contig": contig,
-                    "product": ["miniprot alignment"],
-                    "source": source,
-                    "phase": [[]],
-                    "db_xref": [[]],
-                    "go_terms": [[]],
-                    "note": [
+    infile, should_close = _open_input_stream(gff)
+    try:
+        for line in infile:
+            line = _decode_line(line)
+            if line.startswith("##FASTA"):
+                break
+            if line.startswith("\n") or line.startswith("\r\n") or line.startswith("#"):
+                continue
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            # skip lines that aren't 9 columns
+            if not line.count("\t") == 8:
+                errors["columns"].append(line)
+                continue
+            (
+                contig,
+                source,
+                feature,
+                start,
+                end,
+                score,
+                strand,
+                phase,
+                attributes,
+            ) = line.split("\t")
+            source = unquote(source)
+            feature = unquote(feature)
+            if feature not in [
+                "mRNA",
+                "CDS",
+                "stop_codon",
+            ]:
+                continue
+            if contig not in SeqRecords:
+                errors["contig_name"].append(line)
+                continue
+            start = int(start)
+            end = int(end)
+            ID = None
+            Name = None
+            info = _parse_gff_attributes(attributes)
+            # now can lookup in info dict for values
+            ID = unquote(info["ID"]) if "ID" in info else None
+            Parent = unquote(info["Parent"]) if "Parent" in info else None
+            Target = unquote(info["Target"]) if "Target" in info else None
+            Identity = unquote(info["Identity"]) if "Identity" in info else None
+            Positive = unquote(info["Positive"]) if "Positive" in info else None
+            Rank = unquote(info["Rank"]) if "Rank" in info else None
+            if Target:
+                Name = Target.split()[0]
+            # for error reporting capture unparsed keys
+            for attr, value in info.items():
+                if attr not in ["ID", "Parent", "Identity", "Rank", "Positive", "Target"]:
+                    if attr not in errors["unparsed_attributes"]:
+                        errors["unparsed_attributes"].append(attr)
+            if feature in ["mRNA"]:
+                if not ID:
+                    errors["no_id"].append(line)
+                    continue
+                if ID not in Genes:
+                    if ID not in parsed_id_set:
+                        parsed_ids.append(ID)
+                        parsed_id_set.add(ID)
+                    Genes[ID] = {
+                        "name": Name,
+                        "type": ["mRNA"],
+                        "transcript": [],
+                        "cds_transcript": [],
+                        "protein": [],
+                        "5UTR": [[]],
+                        "3UTR": [[]],
+                        "gene_synonym": [],
+                        "codon_start": [],
+                        "ids": [ID],
+                        "CDS": [[]],
+                        "mRNA": [[]],
+                        "strand": strand,
+                        "EC_number": [[]],
+                        "location": (start, end),
+                        "contig": contig,
+                        "product": ["miniprot alignment"],
+                        "source": source,
+                        "phase": [[]],
+                        "db_xref": [[]],
+                        "go_terms": [[]],
+                        "note": [
+                            [
+                                f"IDENTITY:{Identity}",
+                                f"RANK:{Rank}",
+                                f"Positive:{Positive}",
+                            ]
+                        ],
+                        "partialStart": [],
+                        "partialStop": [],
+                        "pseudo": False,
+                        "score": [],
+                        "target": [],
+                    }
+                else:
+                    if start < Genes[ID]["location"][0]:
+                        Genes[ID]["location"] = (start, Genes[ID]["location"][1])
+                    if end > Genes[ID]["location"][1]:
+                        Genes[ID]["location"] = (Genes[ID]["location"][0], end)
+                    Genes[ID]["note"].append(
                         [
                             f"IDENTITY:{Identity}",
                             f"RANK:{Rank}",
                             f"Positive:{Positive}",
                         ]
-                    ],
-                    "partialStart": [],
-                    "partialStop": [],
-                    "pseudo": False,
-                    "score": [],
-                    "target": [],
-                }
-            else:
-                if start < Genes[ID]["location"][0]:
-                    Genes[ID]["location"] = (start, Genes[ID]["location"][1])
-                if end > Genes[ID]["location"][1]:
-                    Genes[ID]["location"] = (Genes[ID]["location"][0], end)
-                Genes[ID]["Note"].append(
-                    [
-                        f"IDENTITY:{Identity}",
-                        f"RANK:{Rank}",
-                        f"Positive:{Positive}",
-                    ]
-                )
-        elif feature in ["CDS"]:
-            if Parent:
-                # determine which transcript this is get index from id
-                i = Genes[Parent]["ids"].index(Parent)
-                Genes[Parent]["CDS"][i].append((start, end))
-                Genes[Parent]["mRNA"][i].append((start, end))
-                Genes[Parent]["score"].append(round(float(Identity) * 100, 2))
-                Genes[Parent]["target"].append(Target)
-                # add phase
-                try:
-                    Genes[Parent]["phase"][i].append(int(phase))
-                except ValueError:
-                    Genes[Parent]["phase"][i].append("?")
-        elif feature in ["stop_codon"]:
-            if Parent:
-                stop_codons.setdefault(Parent, []).append((contig, strand, start, end))
+                    )
+            elif feature in ["CDS"]:
+                if Parent and Parent in Genes:
+                    # determine which transcript this is get index from id
+                    i = Genes[Parent]["ids"].index(Parent)
+                    Genes[Parent]["CDS"][i].append((start, end))
+                    Genes[Parent]["mRNA"][i].append((start, end))
+                    try:
+                        id_score = round(float(Identity) * 100, 2)
+                    except (ValueError, TypeError):
+                        id_score = 0.0
+                    Genes[Parent]["score"].append(id_score)
+                    Genes[Parent]["target"].append(Target)
+                    Genes[Parent]["phase"][i].append(_safe_phase(phase))
+            elif feature in ["stop_codon"]:
+                if Parent:
+                    stop_codons.setdefault(Parent, []).append((contig, strand, start, end))
+    finally:
+        if should_close:
+            infile.close()
     for parent in parsed_ids:
         g = Genes[parent]
         i = g["ids"].index(parent)
@@ -1297,8 +1333,6 @@ def _gff_miniprot_parser(gff, fasta, Genes):
                     g["CDS"][i][-1] = (s_start, hi)
                     g["mRNA"][i][-1] = (s_start, hi)
                     g["location"] = (min(g["location"][0], s_start), g["location"][1])
-    if not isinstance(gff, (io.BytesIO, io.StringIO)):
-        infile.close()
     return Genes, errors
 
 
@@ -1315,103 +1349,105 @@ def _gff_alignment_parser(gff, fasta, Genes):
         "no_id": [],
     }
     SeqRecords = fasta2headers(fasta)
-    if isinstance(gff, io.BytesIO):
-        gff.seek(0)
-        infile = gff
-    else:
-        infile = zopen(gff)
-    for line in infile:
-        if line.startswith("\n") or line.startswith("#"):
-            errors["comments"].append(line)
-            continue
-        line = line.rstrip()
-        # skip lines that aren't 9 columns
-        if not line.count("\t") == 8:
-            errors["columns"].append(line)
-            continue
-        (
-            contig,
-            source,
-            feature,
-            start,
-            end,
-            score,
-            strand,
-            phase,
-            attributes,
-        ) = line.split("\t")
-        if contig not in SeqRecords:
-            errors["contig_name"].append(line)
-            continue
-        attributes = unquote(attributes)
-        source = unquote(source)
-        feature = unquote(feature)
-        start = int(start)
-        end = int(end)
-        ID = None
-        Name = None
-        info = {}
-        for field in attributes.split(";"):
-            try:
-                k, v = field.split("=", 1)
-                info[k] = v.strip()
-            except (IndexError, ValueError):
-                pass
-        # now can lookup in info dict for values
-        ID = info.get("ID", None)
-        Target = info.get("Target", None)
-        if Target:
-            Name = Target.split()[0]
-        # for error reporting capture unparsed keys
-        for attr, value in info.items():
-            if attr not in ["ID", "Target"]:
-                if attr not in errors["unparsed_attributes"]:
-                    errors["unparsed_attributes"].append(attr)
-        if feature in ["cDNA_match", "EST_match", "nucleotide_to_protein_match"]:
-            if feature == "nucleotide_to_protein_match":
-                product_name = "protein alignment"
-            else:
-                product_name = "transcript alignment"
-            if ID not in Genes:
-                Genes[ID] = {
-                    "name": Name,
-                    "type": ["ncRNA"],
-                    "transcript": [],
-                    "cds_transcript": [],
-                    "protein": [],
-                    "5UTR": [[]],
-                    "3UTR": [[]],
-                    "gene_synonym": [],
-                    "codon_start": [],
-                    "ids": [ID],
-                    "CDS": [[]],
-                    "mRNA": [[(start, end)]],
-                    "strand": strand,
-                    "EC_number": [[]],
-                    "location": (start, end),
-                    "contig": contig,
-                    "product": [product_name],
-                    "source": source,
-                    "phase": [[]],
-                    "db_xref": [[]],
-                    "go_terms": [[]],
-                    "note": [[]],
-                    "partialStart": [],
-                    "partialStop": [],
-                    "pseudo": False,
-                    "score": [round(float(score), 2)],
-                    "target": [Target],
-                }
-            else:
-                if start < Genes[ID]["location"][0]:
-                    Genes[ID]["location"] = (start, Genes[ID]["location"][1])
-                if end > Genes[ID]["location"][1]:
-                    Genes[ID]["location"] = (Genes[ID]["location"][0], end)
-                Genes[ID]["mRNA"][0].append((start, end))
-                Genes[ID]["score"].append(round(float(score), 2))
-                Genes[ID]["target"].append(Target)
-    if not isinstance(gff, (io.BytesIO, io.StringIO)):
-        infile.close()
+    infile, should_close = _open_input_stream(gff)
+    try:
+        for line in infile:
+            line = _decode_line(line)
+            if line.startswith("##FASTA"):
+                break
+            if line.startswith("\n") or line.startswith("\r\n") or line.startswith("#"):
+                continue
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            # skip lines that aren't 9 columns
+            if not line.count("\t") == 8:
+                errors["columns"].append(line)
+                continue
+            (
+                contig,
+                source,
+                feature,
+                start,
+                end,
+                score,
+                strand,
+                phase,
+                attributes,
+            ) = line.split("\t")
+            if contig not in SeqRecords:
+                errors["contig_name"].append(line)
+                continue
+            source = unquote(source)
+            feature = unquote(feature)
+            start = int(start)
+            end = int(end)
+            ID = None
+            Name = None
+            info = _parse_gff_attributes(attributes)
+            # now can lookup in info dict for values
+            ID = unquote(info["ID"]) if "ID" in info else None
+            Target = unquote(info["Target"]) if "Target" in info else None
+            if Target:
+                Name = Target.split()[0]
+            # for error reporting capture unparsed keys
+            for attr, value in info.items():
+                if attr not in ["ID", "Target"]:
+                    if attr not in errors["unparsed_attributes"]:
+                        errors["unparsed_attributes"].append(attr)
+            if feature in ["cDNA_match", "EST_match", "nucleotide_to_protein_match"]:
+                if not ID:
+                    errors["no_id"].append(line)
+                    continue
+                try:
+                    num_score = round(float(score), 2)
+                except (ValueError, TypeError):
+                    num_score = 0.0
+                if feature == "nucleotide_to_protein_match":
+                    product_name = "protein alignment"
+                else:
+                    product_name = "transcript alignment"
+                if ID not in Genes:
+                    Genes[ID] = {
+                        "name": Name,
+                        "type": ["ncRNA"],
+                        "transcript": [],
+                        "cds_transcript": [],
+                        "protein": [],
+                        "5UTR": [[]],
+                        "3UTR": [[]],
+                        "gene_synonym": [],
+                        "codon_start": [],
+                        "ids": [ID],
+                        "CDS": [[]],
+                        "mRNA": [[(start, end)]],
+                        "strand": strand,
+                        "EC_number": [[]],
+                        "location": (start, end),
+                        "contig": contig,
+                        "product": [product_name],
+                        "source": source,
+                        "phase": [[]],
+                        "db_xref": [[]],
+                        "go_terms": [[]],
+                        "note": [[]],
+                        "partialStart": [],
+                        "partialStop": [],
+                        "pseudo": False,
+                        "score": [num_score],
+                        "target": [Target],
+                    }
+                else:
+                    if start < Genes[ID]["location"][0]:
+                        Genes[ID]["location"] = (start, Genes[ID]["location"][1])
+                    if end > Genes[ID]["location"][1]:
+                        Genes[ID]["location"] = (Genes[ID]["location"][0], end)
+                    Genes[ID]["mRNA"][0].append((start, end))
+                    Genes[ID]["score"].append(num_score)
+                    Genes[ID]["target"].append(Target)
+    finally:
+        if should_close:
+            infile.close()
     return Genes, errors
 
 
@@ -1431,480 +1467,425 @@ def _gff_ncbi_parser(gff, fasta, Genes):
     # Collect introns to generate exon coordinates later
     introns_by_parent = {}  # {parent_id: [(start, end), ...]}
     SeqRecords = fasta2headers(fasta)
-    if isinstance(gff, io.BytesIO):
-        gff.seek(0)
-        infile = gff
-    else:
-        infile = zopen(gff)
-    for line in infile:
-        if line.startswith("\n") or line.startswith("#"):
-            errors["comments"].append(line)
-            continue
-        line = line.rstrip()
-        # skip lines that aren't 9 columns
-        if not line.count("\t") == 8:
-            errors["columns"].append(line)
-            continue
-        (
-            contig,
-            source,
-            feature,
-            start,
-            end,
-            score,
-            strand,
-            phase,
-            attributes,
-        ) = line.split("\t")
-        if feature not in [
-            "gene",
-            "mRNA",
-            "transcript",
-            "exon",
-            "CDS",
-            "tRNA",
-            "ncRNA",
-            "rRNA",
-            "pseudogene",
-            "five_prime_UTR",
-            "five_prime_utr",
-            "three_prime_UTR",
-            "three_prime_utr",
-        ]:
-            continue
-        if contig not in SeqRecords:
-            errors["contig_name"].append(line)
-            continue
-        attributes = unquote(attributes)
-        source = unquote(source)
-        feature = unquote(feature)
-        start = int(start)
-        end = int(end)
-        ID = None
-        Parent = None
-        Name = None
-        Product = None
-        GeneFeature = None
-        gbkey = None
-        info = {}
-        for field in attributes.split(";"):
-            try:
-                k, v = field.split("=", 1)
-                info[k] = v.strip()
-            except (IndexError, ValueError):
-                pass
-        # now can lookup in info dict for values
-        ID = info.get("ID", None)
-        if ID and ID.startswith(("gene-", "exon-", "rna-", "cds-")):
-            ID = ID.split("-", 1)[1]
-        Parent = info.get("Parent", None)
-        if Parent and Parent.startswith(("gene-", "rna-")):
-            Parent = Parent.split("-", 1)[1]
-        Name = info.get("gene", None)
-        if "DBxref" in info:
-            DBxref = info.get("DBxref", None)
-        elif "Dbxref" in info:
-            DBxref = info.get("Dbxref", None)
-        elif "dbxref" in info:
-            DBxref = info.get("dbxref", None)
-        else:
-            DBxref = None
-        if DBxref:
-            if "," in DBxref:
-                DBxref = DBxref.split(",")
-            else:
-                DBxref = [DBxref]
-        else:
-            DBxref = []
-        GO = info.get("Ontology_term", None)
-        if GO:
-            if "," in GO:
-                GO = GO.split(",")
-            else:
-                GO = [GO]
-        else:
-            GO = []
-        ECnum = info.get("EC_number", None)
-        if ECnum:
-            if "," in ECnum:
-                ECnum = ECnum.split(",")
-            else:
-                ECnum = [ECnum]
-        else:
-            ECnum = []
-        Note = info.get("Note", None)
-        if not Note and "note" in info:
-            Note = info.get("note")
-        if Note:
-            if "," in Note:
-                Note = Note.split(",")
-            else:
-                Note = [Note]
-        else:
-            Note = []
-        Product = info.get("Product", None)
-        if not Product and "product" in info:
-            Product = info.get("product")
-        if not Product and "description" in info:
-            Product = info.get("description")
-        synonyms = info.get("Alias", None)
-        if not synonyms and "gene_synonym" in info:
-            synonyms = info.get("gene_synonym")
-        if synonyms:
-            if "," in synonyms:
-                synonyms = synonyms.split(",")
-            else:
-                synonyms = [synonyms]
-        else:
-            synonyms = []
-        gbkey = info.get("gbkey", None)
-        # for error reporting capture unparsed keys
-        for attr, value in info.items():
-            if attr not in [
-                "ID",
-                "Parent",
-                "Name",
-                "DBxref",
-                "Dbxref",
-                "dbxref",
-                "Ontology_term",
-                "EC_number",
-                "Note",
-                "note",
-                "Product",
-                "product",
-                "description",
-                "Alias",
-                "gbkey",
-                "gene_synonym",
-            ]:
-                if attr not in errors["unparsed_attributes"]:
-                    errors["unparsed_attributes"].append(attr)
-        # now we can do add to dictionary these parsed values
-        # genbank gff files are incorrect for tRNA so check if gbkey exists and make up gene on the fly
-        if feature in [
-            "gene",
-            "pseudogene",
-            "ncRNA_gene",
-            "rRNA_gene",
-            "snoRNA_gene",
-            "snRNA_gene",
-            "telomerase_RNA_gene",
-            "transposable_element_gene",
-            "tRNA_gene",
-        ]:
-            if ID not in Genes:
-                if feature == "pseudogene":
-                    pseudoFlag = True
-                else:
-                    pseudoFlag = False
-                Genes[ID] = {
-                    "name": Name,
-                    "type": [],
-                    "transcript": [],
-                    "cds_transcript": [],
-                    "protein": [],
-                    "5UTR": [],
-                    "3UTR": [],
-                    "gene_synonym": synonyms,
-                    "codon_start": [],
-                    "ids": [],
-                    "CDS": [],
-                    "mRNA": [],
-                    "strand": strand,
-                    "EC_number": [],
-                    "location": (start, end),
-                    "contig": contig,
-                    "product": [],
-                    "source": source,
-                    "phase": [],
-                    "db_xref": [],
-                    "go_terms": [],
-                    "note": [],
-                    "partialStart": [],
-                    "partialStop": [],
-                    "pseudo": pseudoFlag,
-                }
-            else:
-                if start < Genes[ID]["location"][0]:
-                    Genes[ID]["location"] = (start, Genes[ID]["location"][1])
-                if end > Genes[ID]["location"][1]:
-                    Genes[ID]["location"] = (Genes[ID]["location"][0], end)
-        else:
-            if not ID:
-                if Name:
-                    ID = Name
-                # one of the dumbest things I've seen in ensembl they have only Parent=
-                elif feature in ["three_prime_UTR", "five_prime_UTR"]:
-                    ID = str(uuid.uuid4())
-                else:
-                    errors["no_id"].append(line)
-                    continue
-            if not Parent:
-                errors["no_parent"].append(line)
+    infile, should_close = _open_input_stream(gff)
+    try:
+        for line in infile:
+            line = _decode_line(line)
+            if line.startswith("##FASTA"):
+                break
+            if line.startswith("\n") or line.startswith("\r\n") or line.startswith("#"):
                 continue
-            if feature in [
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            # skip lines that aren't 9 columns
+            if not line.count("\t") == 8:
+                errors["columns"].append(line)
+                continue
+            (
+                contig,
+                source,
+                feature,
+                start,
+                end,
+                score,
+                strand,
+                phase,
+                attributes,
+            ) = line.split("\t")
+            source = unquote(source)
+            feature = unquote(feature)
+            if feature not in [
+                "gene",
+                "pseudogene",
+                "ncRNA_gene",
+                "rRNA_gene",
+                "snoRNA_gene",
+                "snRNA_gene",
+                "telomerase_RNA_gene",
+                "transposable_element_gene",
+                "tRNA_gene",
                 "mRNA",
                 "transcript",
+                "exon",
+                "noncoding_exon",
+                "pseudogenic_exon",
+                "CDS",
                 "tRNA",
                 "ncRNA",
                 "rRNA",
                 "snoRNA",
                 "snRNA",
                 "telomerase_RNA",
+                "five_prime_UTR",
+                "five_prime_utr",
+                "three_prime_UTR",
+                "three_prime_utr",
+                "intron",
             ]:
-                if gbkey and gbkey == "misc_RNA":
-                    feature = "ncRNA"
-                if not Product:
-                    if feature in ["mRNA", "transcript"]:
-                        Product = "hypothetical protein"
-                if Parent not in Genes:
-                    Genes[Parent] = {
+                continue
+            if contig not in SeqRecords:
+                errors["contig_name"].append(line)
+                continue
+            start = int(start)
+            end = int(end)
+            ID = None
+            Parent = None
+            Name = None
+            Product = None
+            GeneFeature = None
+            gbkey = None
+            info = _parse_gff_attributes(attributes)
+            # now can lookup in info dict for values
+            ID = unquote(info["ID"]) if "ID" in info else None
+            if ID and ID.startswith(("gene-", "exon-", "rna-", "cds-")):
+                ID = ID.split("-", 1)[1]
+            Parent = info.get("Parent", None)
+            Name = unquote(info["gene"]) if "gene" in info else None
+            if "DBxref" in info:
+                DBxref = info.get("DBxref", None)
+            elif "Dbxref" in info:
+                DBxref = info.get("Dbxref", None)
+            elif "dbxref" in info:
+                DBxref = info.get("dbxref", None)
+            else:
+                DBxref = None
+            DBxref = _split_unquote(DBxref)
+            GO = _split_unquote(info.get("Ontology_term", None))
+            ECnum = _split_unquote(info.get("EC_number", None))
+            raw_note = info.get("Note", None)
+            if not raw_note and "note" in info:
+                raw_note = info.get("note")
+            Note = _split_unquote(raw_note)
+            raw_prod = info.get("Product", None)
+            if not raw_prod and "product" in info:
+                raw_prod = info.get("product")
+            if not raw_prod and "description" in info:
+                raw_prod = info.get("description")
+            Product = unquote(raw_prod) if raw_prod else None
+            raw_syn = info.get("Alias", None)
+            if not raw_syn and "gene_synonym" in info:
+                raw_syn = info.get("gene_synonym")
+            synonyms = _split_unquote(raw_syn)
+            gbkey = unquote(info["gbkey"]) if "gbkey" in info else None
+            # for error reporting capture unparsed keys
+            for attr, value in info.items():
+                if attr not in [
+                    "ID",
+                    "Parent",
+                    "Name",
+                    "DBxref",
+                    "Dbxref",
+                    "dbxref",
+                    "Ontology_term",
+                    "EC_number",
+                    "Note",
+                    "note",
+                    "Product",
+                    "product",
+                    "description",
+                    "Alias",
+                    "gbkey",
+                    "gene_synonym",
+                ]:
+                    if attr not in errors["unparsed_attributes"]:
+                        errors["unparsed_attributes"].append(attr)
+            if feature in [
+                "gene",
+                "pseudogene",
+                "ncRNA_gene",
+                "rRNA_gene",
+                "snoRNA_gene",
+                "snRNA_gene",
+                "telomerase_RNA_gene",
+                "transposable_element_gene",
+                "tRNA_gene",
+            ]:
+                if ID not in Genes:
+                    if feature == "pseudogene":
+                        pseudoFlag = True
+                    else:
+                        pseudoFlag = False
+                    Genes[ID] = {
                         "name": Name,
-                        "type": [feature],
+                        "type": [],
                         "transcript": [],
                         "cds_transcript": [],
                         "protein": [],
-                        "5UTR": [[]],
-                        "3UTR": [[]],
-                        "codon_start": [[]],
-                        "ids": [ID],
-                        "CDS": [[]],
-                        "mRNA": [[]],
+                        "5UTR": [],
+                        "3UTR": [],
+                        "gene_synonym": synonyms,
+                        "codon_start": [],
+                        "ids": [],
+                        "CDS": [],
+                        "mRNA": [],
                         "strand": strand,
+                        "EC_number": [],
                         "location": (start, end),
                         "contig": contig,
-                        "product": [Product],
+                        "product": [],
                         "source": source,
-                        "phase": [[]],
-                        "gene_synonym": synonyms,
-                        "db_xref": [DBxref],
-                        "go_terms": [GO],
-                        "EC_number": [ECnum],
-                        "note": [Note],
-                        "partialStart": [False],
-                        "partialStop": [False],
-                        "pseudo": False,
+                        "phase": [],
+                        "db_xref": [],
+                        "go_terms": [],
+                        "note": [],
+                        "partialStart": [],
+                        "partialStop": [],
+                        "pseudo": pseudoFlag,
                     }
                 else:
-                    Genes[Parent]["ids"].append(ID)
-                    Genes[Parent]["mRNA"].append([])
-                    Genes[Parent]["CDS"].append([])
-                    Genes[Parent]["phase"].append([])
-                    Genes[Parent]["5UTR"].append([])
-                    Genes[Parent]["3UTR"].append([])
-                    Genes[Parent]["codon_start"].append([])
-                    Genes[Parent]["partialStart"].append(False)
-                    Genes[Parent]["partialStop"].append(False)
-                    Genes[Parent]["product"].append(Product)
-                    Genes[Parent]["db_xref"].append(DBxref)
-                    Genes[Parent]["EC_number"].append(ECnum)
-                    Genes[Parent]["gene_synonym"] += synonyms
-                    Genes[Parent]["go_terms"].append(GO)
-                    Genes[Parent]["note"].append(Note)
-                    Genes[Parent]["type"].append(feature)
-                    # double check mRNA features are contained in gene coordinates
-                    if start < Genes[Parent]["location"][0]:
-                        Genes[Parent]["location"] = (
-                            start,
-                            Genes[Parent]["location"][1],
-                        )
-                    if end > Genes[Parent]["location"][1]:
-                        Genes[Parent]["location"] = (
-                            Genes[Parent]["location"][0],
-                            end,
-                        )
-                if ID not in idParent:
-                    idParent[ID] = Parent
-            # treat exon features (including non-standard exon types)
-            elif feature in ["exon", "noncoding_exon", "pseudogenic_exon"]:
-                if "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
-                        GeneFeature = idParent.get(p)
-                    if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[]],
-                                "3UTR": [[]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [],
-                                "mRNA": [[(start, end)]],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[]],
-                                "db_xref": [],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": synonyms,
-                            }
+                    if start < Genes[ID]["location"][0]:
+                        Genes[ID]["location"] = (start, Genes[ID]["location"][1])
+                    if end > Genes[ID]["location"][1]:
+                        Genes[ID]["location"] = (Genes[ID]["location"][0], end)
+            else:
+                if not Parent:
+                    errors["no_parent"].append(line)
+                    continue
+                parents = []
+                for p in _split_unquote(Parent):
+                    if p.startswith(("gene-", "rna-")):
+                        p = p.split("-", 1)[1]
+                    parents.append(p)
+                if feature in [
+                    "mRNA",
+                    "transcript",
+                    "tRNA",
+                    "ncRNA",
+                    "rRNA",
+                    "snoRNA",
+                    "snRNA",
+                    "telomerase_RNA",
+                ]:
+                    if not ID:
+                        if Name:
+                            ID = Name
                         else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["mRNA"][i].append((start, end))
-            # treat codings sequence features
-            elif feature == "CDS":
-                if "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
+                            errors["no_id"].append(line)
+                            continue
+                    parent_id = parents[0]
+                    if gbkey and gbkey == "misc_RNA":
+                        feature = "ncRNA"
+                    if not Product:
+                        if feature in ["mRNA", "transcript"]:
+                            Product = "hypothetical protein"
+                    if parent_id not in Genes:
+                        Genes[parent_id] = {
+                            "name": Name,
+                            "type": [feature],
+                            "transcript": [],
+                            "cds_transcript": [],
+                            "protein": [],
+                            "5UTR": [[]],
+                            "3UTR": [[]],
+                            "codon_start": [[]],
+                            "ids": [ID],
+                            "CDS": [[]],
+                            "mRNA": [[]],
+                            "strand": strand,
+                            "location": (start, end),
+                            "contig": contig,
+                            "product": [Product],
+                            "source": source,
+                            "phase": [[]],
+                            "gene_synonym": synonyms,
+                            "db_xref": [DBxref],
+                            "go_terms": [GO],
+                            "EC_number": [ECnum],
+                            "note": [Note],
+                            "partialStart": [False],
+                            "partialStop": [False],
+                            "pseudo": False,
+                        }
+                    else:
+                        Genes[parent_id]["ids"].append(ID)
+                        Genes[parent_id]["mRNA"].append([])
+                        Genes[parent_id]["CDS"].append([])
+                        Genes[parent_id]["phase"].append([])
+                        Genes[parent_id]["5UTR"].append([])
+                        Genes[parent_id]["3UTR"].append([])
+                        Genes[parent_id]["codon_start"].append([])
+                        Genes[parent_id]["partialStart"].append(False)
+                        Genes[parent_id]["partialStop"].append(False)
+                        Genes[parent_id]["product"].append(Product)
+                        Genes[parent_id]["db_xref"].append(DBxref)
+                        Genes[parent_id]["EC_number"].append(ECnum)
+                        Genes[parent_id]["gene_synonym"] += synonyms
+                        Genes[parent_id]["go_terms"].append(GO)
+                        Genes[parent_id]["note"].append(Note)
+                        Genes[parent_id]["type"].append(feature)
+                        if start < Genes[parent_id]["location"][0]:
+                            Genes[parent_id]["location"] = (
+                                start,
+                                Genes[parent_id]["location"][1],
+                            )
+                        if end > Genes[parent_id]["location"][1]:
+                            Genes[parent_id]["location"] = (
+                                Genes[parent_id]["location"][0],
+                                end,
+                            )
+                    if ID not in idParent:
+                        idParent[ID] = parent_id
+                # treat exon features (including non-standard exon types)
+                elif feature in ["exon", "noncoding_exon", "pseudogenic_exon"]:
+                    for p in parents:
                         GeneFeature = idParent.get(p)
-                    if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[]],
-                                "3UTR": [[]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [[(start, end)]],
-                                "mRNA": [],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[]],
-                                "db_xref": [DBxref],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": synonyms,
-                            }
-                        else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["CDS"][i].append((start, end))
-                            if DBxref:
-                                for dbx in DBxref:
-                                    if dbx not in Genes[GeneFeature]["db_xref"][i]:
-                                        Genes[GeneFeature]["db_xref"][i].append(dbx)
-                            # add phase
-                            try:
-                                Genes[GeneFeature]["phase"][i].append(int(phase))
-                            except ValueError:
-                                Genes[GeneFeature]["phase"][i].append("?")
-            # treat 5' UTRs
-            elif feature == "five_prime_UTR" or feature == "five_prime_utr":
-                if "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
+                        if GeneFeature:
+                            if GeneFeature not in Genes:
+                                Genes[GeneFeature] = {
+                                    "name": Name,
+                                    "type": [],
+                                    "transcript": [],
+                                    "cds_transcript": [],
+                                    "protein": [],
+                                    "5UTR": [[]],
+                                    "3UTR": [[]],
+                                    "codon_start": [[]],
+                                    "ids": [p],
+                                    "CDS": [],
+                                    "mRNA": [[(start, end)]],
+                                    "strand": strand,
+                                    "location": None,
+                                    "contig": contig,
+                                    "product": [],
+                                    "source": source,
+                                    "phase": [[]],
+                                    "db_xref": [],
+                                    "go_terms": [],
+                                    "EC_number": [],
+                                    "note": [],
+                                    "partialStart": [False],
+                                    "partialStop": [False],
+                                    "pseudo": False,
+                                    "gene_synonym": synonyms,
+                                }
+                            else:
+                                i = Genes[GeneFeature]["ids"].index(p)
+                                Genes[GeneFeature]["mRNA"][i].append((start, end))
+                # treat coding sequence features
+                elif feature == "CDS":
+                    for p in parents:
                         GeneFeature = idParent.get(p)
-                    if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[(start, end)]],
-                                "3UTR": [[]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [],
-                                "mRNA": [[(start, end)]],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[]],
-                                "db_xref": [],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": synonyms,
-                            }
-                        else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["5UTR"][i].append((start, end))
-            # treat 3' UTR
-            elif feature == "three_prime_UTR" or feature == "three_prime_utr":
-                if "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
+                        if GeneFeature:
+                            if GeneFeature not in Genes:
+                                Genes[GeneFeature] = {
+                                    "name": Name,
+                                    "type": [],
+                                    "transcript": [],
+                                    "cds_transcript": [],
+                                    "protein": [],
+                                    "5UTR": [[]],
+                                    "3UTR": [[]],
+                                    "codon_start": [[]],
+                                    "ids": [p],
+                                    "CDS": [[(start, end)]],
+                                    "mRNA": [],
+                                    "strand": strand,
+                                    "location": None,
+                                    "contig": contig,
+                                    "product": [],
+                                    "source": source,
+                                    "phase": [[_safe_phase(phase)]],
+                                    "db_xref": [DBxref],
+                                    "go_terms": [],
+                                    "EC_number": [],
+                                    "note": [],
+                                    "partialStart": [False],
+                                    "partialStop": [False],
+                                    "pseudo": False,
+                                    "gene_synonym": synonyms,
+                                }
+                            else:
+                                i = Genes[GeneFeature]["ids"].index(p)
+                                Genes[GeneFeature]["CDS"][i].append((start, end))
+                                if DBxref:
+                                    for dbx in DBxref:
+                                        if dbx not in Genes[GeneFeature]["db_xref"][i]:
+                                            Genes[GeneFeature]["db_xref"][i].append(dbx)
+                                Genes[GeneFeature]["phase"][i].append(_safe_phase(phase))
+                # treat 5' UTRs
+                elif feature == "five_prime_UTR" or feature == "five_prime_utr":
+                    for p in parents:
                         GeneFeature = idParent.get(p)
-                    if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[]],
-                                "3UTR": [[(start, end)]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [],
-                                "mRNA": [[(start, end)]],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[]],
-                                "db_xref": [],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": synonyms,
-                            }
-                        else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["3UTR"][i].append((start, end))
-            # handle intron features - collect them for later processing
-            elif feature == "intron":
-                if Parent:
-                    if Parent not in introns_by_parent:
-                        introns_by_parent[Parent] = []
-                    introns_by_parent[Parent].append((start, end))
+                        if GeneFeature:
+                            if GeneFeature not in Genes:
+                                Genes[GeneFeature] = {
+                                    "name": Name,
+                                    "type": [],
+                                    "transcript": [],
+                                    "cds_transcript": [],
+                                    "protein": [],
+                                    "5UTR": [[(start, end)]],
+                                    "3UTR": [[]],
+                                    "codon_start": [[]],
+                                    "ids": [p],
+                                    "CDS": [],
+                                    "mRNA": [[(start, end)]],
+                                    "strand": strand,
+                                    "location": None,
+                                    "contig": contig,
+                                    "product": [],
+                                    "source": source,
+                                    "phase": [[]],
+                                    "db_xref": [],
+                                    "go_terms": [],
+                                    "EC_number": [],
+                                    "note": [],
+                                    "partialStart": [False],
+                                    "partialStop": [False],
+                                    "pseudo": False,
+                                    "gene_synonym": synonyms,
+                                }
+                            else:
+                                i = Genes[GeneFeature]["ids"].index(p)
+                                Genes[GeneFeature]["5UTR"][i].append((start, end))
+                # treat 3' UTR
+                elif feature == "three_prime_UTR" or feature == "three_prime_utr":
+                    for p in parents:
+                        GeneFeature = idParent.get(p)
+                        if GeneFeature:
+                            if GeneFeature not in Genes:
+                                Genes[GeneFeature] = {
+                                    "name": Name,
+                                    "type": [],
+                                    "transcript": [],
+                                    "cds_transcript": [],
+                                    "protein": [],
+                                    "5UTR": [[]],
+                                    "3UTR": [[(start, end)]],
+                                    "codon_start": [[]],
+                                    "ids": [p],
+                                    "CDS": [],
+                                    "mRNA": [[(start, end)]],
+                                    "strand": strand,
+                                    "location": None,
+                                    "contig": contig,
+                                    "product": [],
+                                    "source": source,
+                                    "phase": [[]],
+                                    "db_xref": [],
+                                    "go_terms": [],
+                                    "EC_number": [],
+                                    "note": [],
+                                    "partialStart": [False],
+                                    "partialStop": [False],
+                                    "pseudo": False,
+                                    "gene_synonym": synonyms,
+                                }
+                            else:
+                                i = Genes[GeneFeature]["ids"].index(p)
+                                Genes[GeneFeature]["3UTR"][i].append((start, end))
+                # handle intron features - collect them for later processing
+                elif feature == "intron":
+                    for p in parents:
+                        introns_by_parent.setdefault(p, []).append((start, end))
+    finally:
+        if should_close:
+            infile.close()
 
     # Process introns to generate exon coordinates
     _process_introns_to_exons(Genes, introns_by_parent, idParent, {})
 
-    if not isinstance(gff, (io.BytesIO, io.StringIO)):
-        infile.close()
     return Genes, errors
 
 
@@ -2174,48 +2155,61 @@ def _detect_format(gff):
     # this is incomplete search, but sniff if this is an NCBI GFF3 record
     parser = _gff_default_parser
     _format = "default"
-    if isinstance(gff, (io.BytesIO, io.StringIO)):
-        gff.seek(0)
-        infile = gff
-    else:
-        infile = zopen(gff)
-    for line in infile:
-        if line.startswith("#"):
-            if "!processor NCBI annotwriter" in line:
-                parser = _gff_ncbi_parser
-                _format = "ncbi"
-        else:
-            break
-    if not isinstance(gff, (io.BytesIO, io.StringIO)):
-        infile.close()
+    infile, should_close = _open_input_stream(gff)
+    try:
+        for line in infile:
+            line = _decode_line(line)
+            if not line.strip():
+                continue
+            if line.startswith("#"):
+                if "!processor NCBI annotwriter" in line:
+                    parser = _gff_ncbi_parser
+                    _format = "ncbi"
+            else:
+                break
+    finally:
+        if should_close:
+            infile.close()
     return parser, _format
 
 
 def _detect_gtf_format(gff):
-    # this is incomplete search, but sniff if this is an NCBI GFF3 record
+    # Detect GTF flavor (default, genemark, jgi)
     parser = _gtf_default_parser
     _format = "default"
-    if isinstance(gff, io.BytesIO):
-        gff.seek(0)
-        infile = gff
-    else:
-        infile = zopen(gff)
+    infile, should_close = _open_input_stream(gff)
     features = set()
-    for i, line in enumerate(infile):
-        if line.startswith(("\n", "#")):
-            continue
-        cols = line.split("\t")
-        features.add(cols[2])
-        if i == 1000:  # look at first 1000 lines should be sufficient?
-            break
-    if "exon" not in features:
-        parser = _gtf_genemark_parser
-        _format = "genemark"
-    elif "gene" not in features:
+    has_jgi_attrs = False
+    has_std_attrs = False
+    try:
+        seen = 0
+        for line in infile:
+            line = _decode_line(line)
+            if line.startswith("#") or not line.strip():
+                continue
+            cols = line.rstrip("\r\n").split("\t")
+            if len(cols) != 9:
+                continue
+            features.add(cols[2])
+            attrs = _parse_gtf_attributes(cols[8])
+            if "transcriptId" in attrs or "proteinId" in attrs:
+                has_jgi_attrs = True
+            if "gene_id" in attrs or "transcript_id" in attrs:
+                has_std_attrs = True
+            if "name" in attrs and not has_std_attrs:
+                has_jgi_attrs = True
+            seen += 1
+            if seen >= 1000:
+                break
+    finally:
+        if should_close:
+            infile.close()
+    if has_jgi_attrs and not has_std_attrs:
         parser = _gtf_jgi_parser
         _format = "jgi"
-    if not isinstance(gff, io.BytesIO):
-        infile.close()
+    elif "exon" not in features and "CDS" in features:
+        parser = _gtf_genemark_parser
+        _format = "genemark"
     return parser, _format
 
 
@@ -2233,8 +2227,15 @@ def _clean_ncbi_names(annot):
 def _longest_orf(annot, fadict, minlen=50, table=1):
     # this is for alignment phasing, where we go through each gene
     # and see if can find full length coding region
+    start_codons = set(codon_table[table]["start"])
+    stop_codons = {codon for codon, aa in codon_table[table]["table"].items() if aa == "*"}
     Clean = {}
     for k, v in annot.items():
+        if not v.get("mRNA") or not v["mRNA"][0]:
+            v["partialStart"] = [False]
+            v["partialStop"] = [False]
+            Clean[k] = v
+            continue
         if v["strand"] == "+":
             sortedExons = sorted(v["mRNA"][0], key=lambda tup: tup[0])
         else:
@@ -2244,74 +2245,88 @@ def _longest_orf(annot, fadict, minlen=50, table=1):
             searchSeq = RevComp(mrnaSeq).upper()
         else:
             searchSeq = mrnaSeq.upper()
-        # get all possible ORFs from the mRNA sequence
-        valid_starts = "|".join(codon_table[table]["start"])
-        allORFS = re.findall(rf"((?:{valid_starts})(?:\S{{3}})*?T(?:AG|AA|GA))", searchSeq)
-        longestORF = None
-        # if you found ORFs, then we'll get the longest one and see if meets criterea
-        if len(allORFS) > 0:
-            longestORF = max(allORFS, key=len)
-            if len(longestORF) > minlen * 3:  # than at least min prot length
-                # prot = translate(longestORF, "+", 0, table=table)
-                # now find out where this ORF is in the coords, sort all back to left --> right
-                if v["strand"] == "-":
-                    longestORF = RevComp(longestORF)
-                    sortedExons = sorted(v["mRNA"][0], key=lambda tup: tup[0])
-                # find left most position
-                left_pos = mrnaSeq.upper().index(longestORF)
-                # map the coords
-                CDS = []
-                cov = 0
-                lenOrf = len(longestORF)
-                c = 0
-                for i, (s, e) in enumerate(sortedExons):
-                    gap_len = e - s + 1
-                    last = c
-                    c += gap_len
-                    if c > left_pos:
-                        start_pos = s + left_pos - last
-                        break
-
-                for i, (s, f) in enumerate(sortedExons):
-                    if s <= start_pos <= f:  # means should start in this exon
-                        if (start_pos + lenOrf - 1) <= f:  # then single coord
+        # Frame-wise linear scan finds overlapping ORFs across all 3 frames in O(L)
+        seq_len = len(searchSeq)
+        best_start = None
+        best_end = None
+        best_len = 0
+        for frame in (0, 1, 2):
+            orf_start = None
+            for pos in range(frame, seq_len - 2, 3):
+                codon = searchSeq[pos : pos + 3]
+                if orf_start is None:
+                    if codon in start_codons:
+                        orf_start = pos
+                elif codon in stop_codons:
+                    orf_end = pos + 3
+                    orf_len = orf_end - orf_start
+                    if orf_len > best_len:
+                        best_start = orf_start
+                        best_end = orf_end
+                        best_len = orf_len
+                    orf_start = None
+        # Check if longest ORF meets minimum protein length criterion
+        if best_start is not None and best_len > minlen * 3:
+            longestORF = searchSeq[best_start:best_end]
+            if v["strand"] == "-":
+                longestORF = RevComp(longestORF)
+                sortedExons = sorted(v["mRNA"][0], key=lambda tup: tup[0])
+                left_pos = seq_len - best_end
+            else:
+                left_pos = best_start
+            # map the coords
+            CDS = []
+            cov = 0
+            lenOrf = len(longestORF)
+            c = 0
+            start_pos = None
+            for s, e in sortedExons:
+                gap_len = e - s + 1
+                last = c
+                c += gap_len
+                if c > left_pos:
+                    start_pos = s + left_pos - last
+                    break
+            if start_pos is not None:
+                for s, f in sortedExons:
+                    if s <= start_pos <= f:
+                        if (start_pos + lenOrf - 1) <= f:
                             CDS.append((start_pos, (start_pos + lenOrf - 1)))
                             break
-                        else:  # spans multiple coords
+                        else:
                             CDS.append((start_pos, f))
                             cov += f - start_pos + 1
                     elif len(CDS) > 0:
                         if cov < lenOrf:
                             remainder = lenOrf - cov
-                            if (f - s) < remainder:
+                            if (f - s + 1) <= remainder:
                                 CDS.append((s, f))
                                 cov += f - s + 1
                             else:
                                 CDS.append((s, s + remainder - 1))
                                 break
-                # see if this is correct
-                cdsSeq = getSeqRegions(fadict, v["contig"], CDS)
-                try:
-                    assert cdsSeq.upper() == longestORF.upper()
-                    # okay, then we can add CDS and change type
-                    v["type"] = ["mRNA"]
-                    if v["strand"] == "+":
-                        v["CDS"] = [sorted(CDS, key=lambda tup: tup[0])]
-                    else:
-                        v["CDS"] = [sorted(CDS, key=lambda tup: tup[0], reverse=True)]
-                    v["phase"] = [["?"] * len(CDS)]
-                    v["partialStart"] = [False]
-                    v["partialStop"] = [False]
-                    Clean[k] = v
-                except AssertionError:
-                    v["partialStart"] = [False]
-                    v["partialStop"] = [False]
-                    Clean[k] = v
+            cdsSeq = getSeqRegions(fadict, v["contig"], CDS) if CDS else ""
+            if CDS and cdsSeq.upper() == longestORF.upper():
+                v["type"] = ["mRNA"]
+                if v["strand"] == "+":
+                    sorted_cds = sorted(CDS, key=lambda tup: tup[0])
+                else:
+                    sorted_cds = sorted(CDS, key=lambda tup: tup[0], reverse=True)
+                v["CDS"] = [sorted_cds]
+                phases = []
+                cur_phase = 0
+                for cs, ce in sorted_cds:
+                    phases.append(cur_phase)
+                    cur_phase = (cur_phase - (ce - cs + 1)) % 3
+                v["phase"] = [phases]
+                v["partialStart"] = [False]
+                v["partialStop"] = [False]
+                Clean[k] = v
             else:
                 v["partialStart"] = [False]
                 v["partialStop"] = [False]
                 Clean[k] = v
-        else:  # did not find orfs so add as is
+        else:
             v["partialStart"] = [False]
             v["partialStop"] = [False]
             Clean[k] = v
@@ -2319,8 +2334,7 @@ def _longest_orf(annot, fadict, minlen=50, table=1):
 
 
 def _gtf_default_parser(gtf, fasta, Genes, gtf_format="default"):
-    # this is the default general parser to populate the dictionary
-    # idea is to go through line by line and parse the records and add to Genes dictionary
+    # General GTF parser supporting standard gene/transcript/exon/CDS/UTR/stop_codon records
     errors = {
         "contig_name": [],
         "columns": [],
@@ -2330,368 +2344,267 @@ def _gtf_default_parser(gtf, fasta, Genes, gtf_format="default"):
         "no_id": [],
     }
     idParent = {}
+    stop_codons = {}
     SeqRecords = fasta2headers(fasta)
-    if isinstance(gtf, io.BytesIO):
-        gtf.seek(0)
-        infile = gtf
-    else:
-        infile = zopen(gtf)
-    for line in infile:
-        if line.startswith("\n") or line.startswith("#"):
-            errors["comments"].append(line)
-            continue
-        line = line.rstrip()
-        # skip lines that aren't 9 columns
-        if not line.count("\t") == 8:
-            errors["columns"].append(line)
-            continue
-        (
-            contig,
-            source,
-            feature,
-            start,
-            end,
-            score,
-            strand,
-            phase,
-            attributes,
-        ) = line.split("\t")
-        if feature not in [
-            "gene",
-            "transcript",
-            "mRNA",
-            "exon",
-            "CDS",
-            "three_prime_utr",
-            "five_prime_utr",
-            "5UTR",
-            "3UTR",
-        ]:
-            continue
-        if contig not in SeqRecords:
-            errors["contig_name"].append(line)
-            continue
-        attributes = unquote(attributes)
-        source = unquote(source)
-        feature = unquote(feature)
-        start = int(start)
-        end = int(end)
-        ID = None
-        Parent = None
-        Name = None
-        Product = None
-        GeneFeature = None
-        info = {}
-        for field in attributes.split(";"):
-            try:
-                k, v = field.rsplit(" ", 1)
-                info[k.strip()] = v.strip().replace('"', "")
-            except (IndexError, ValueError):
-                pass
-        # now we can do add to dictionary these parsed values
-        # genbank gff files are incorrect for tRNA so check if gbkey exists and make up gene on the fly
-        if feature in ["gene"]:
-            ID = info.get("gene_id", None)
-            Name = info.get("gene_name", None)
-            feature_type = info.get("gene_biotype", None)
-            if ID not in Genes:
-                if feature_type and feature_type == "pseudogene":
-                    pseudoFlag = True
+    infile, should_close = _open_input_stream(gtf)
+    try:
+        for line in infile:
+            line = _decode_line(line)
+            if line.startswith("##FASTA"):
+                break
+            if line.startswith("\n") or line.startswith("\r\n") or line.startswith("#"):
+                continue
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            if not line.count("\t") == 8:
+                errors["columns"].append(line)
+                continue
+            (
+                contig,
+                source,
+                feature,
+                start,
+                end,
+                score,
+                strand,
+                phase,
+                attributes,
+            ) = line.split("\t")
+            source = unquote(source)
+            feature = unquote(feature)
+            if feature not in [
+                "gene",
+                "transcript",
+                "mRNA",
+                "exon",
+                "noncoding_exon",
+                "pseudogenic_exon",
+                "CDS",
+                "stop_codon",
+                "three_prime_utr",
+                "five_prime_utr",
+                "5UTR",
+                "3UTR",
+            ]:
+                continue
+            if contig not in SeqRecords:
+                errors["contig_name"].append(line)
+                continue
+            start = int(start)
+            end = int(end)
+            info = _parse_gtf_attributes(attributes)
+
+            def _ensure_gtf_transcript(gene_id, tx_id, tx_type="mRNA", product=None, name=None):
+                if gene_id not in Genes:
+                    Genes[gene_id] = {
+                        "name": name,
+                        "type": [tx_type],
+                        "transcript": [],
+                        "cds_transcript": [],
+                        "protein": [],
+                        "5UTR": [[]],
+                        "3UTR": [[]],
+                        "codon_start": [[]],
+                        "ids": [tx_id],
+                        "CDS": [[]],
+                        "mRNA": [[]],
+                        "strand": strand,
+                        "location": (start, end),
+                        "contig": contig,
+                        "product": [product],
+                        "source": source,
+                        "phase": [[]],
+                        "gene_synonym": [],
+                        "db_xref": [[]],
+                        "go_terms": [[]],
+                        "EC_number": [[]],
+                        "note": [[]],
+                        "partialStart": [False],
+                        "partialStop": [False],
+                        "pseudo": False,
+                    }
+                    idParent[tx_id] = gene_id
+                    return 0
+                if tx_id not in Genes[gene_id]["ids"]:
+                    Genes[gene_id]["ids"].append(tx_id)
+                    Genes[gene_id]["mRNA"].append([])
+                    Genes[gene_id]["CDS"].append([])
+                    Genes[gene_id]["phase"].append([])
+                    Genes[gene_id]["5UTR"].append([])
+                    Genes[gene_id]["3UTR"].append([])
+                    Genes[gene_id]["codon_start"].append([])
+                    Genes[gene_id]["partialStart"].append(False)
+                    Genes[gene_id]["partialStop"].append(False)
+                    Genes[gene_id]["product"].append(product)
+                    Genes[gene_id]["db_xref"].append([])
+                    Genes[gene_id]["EC_number"].append([])
+                    Genes[gene_id]["go_terms"].append([])
+                    Genes[gene_id]["note"].append([])
+                    Genes[gene_id]["type"].append(tx_type)
+                    idParent[tx_id] = gene_id
+                loc = Genes[gene_id].get("location")
+                if loc is None:
+                    Genes[gene_id]["location"] = (start, end)
                 else:
-                    pseudoFlag = False
-                Genes[ID] = {
-                    "name": Name,
-                    "type": [],
-                    "transcript": [],
-                    "cds_transcript": [],
-                    "protein": [],
-                    "5UTR": [],
-                    "3UTR": [],
-                    "gene_synonym": [],
-                    "codon_start": [],
-                    "ids": [],
-                    "CDS": [],
-                    "mRNA": [],
-                    "strand": strand,
-                    "EC_number": [],
-                    "location": (start, end),
-                    "contig": contig,
-                    "product": [],
-                    "source": source,
-                    "phase": [],
-                    "db_xref": [],
-                    "go_terms": [],
-                    "note": [],
-                    "partialStart": [],
-                    "partialStop": [],
-                    "pseudo": pseudoFlag,
-                }
-            else:
-                if start < Genes[ID]["location"][0]:
-                    Genes[ID]["location"] = (start, Genes[ID]["location"][1])
-                if end > Genes[ID]["location"][1]:
-                    Genes[ID]["location"] = (Genes[ID]["location"][0], end)
-        else:
-            if feature in ["mRNA", "transcript"]:
+                    Genes[gene_id]["location"] = (min(loc[0], start), max(loc[1], end))
+                return Genes[gene_id]["ids"].index(tx_id)
+
+            if feature == "gene":
+                ID = info.get("gene_id", None)
+                Name = info.get("gene_name", None)
+                feature_type = info.get("gene_biotype", None)
+                if not ID:
+                    errors["no_id"].append(line)
+                    continue
+                if ID not in Genes:
+                    Genes[ID] = {
+                        "name": Name,
+                        "type": [],
+                        "transcript": [],
+                        "cds_transcript": [],
+                        "protein": [],
+                        "5UTR": [],
+                        "3UTR": [],
+                        "gene_synonym": [],
+                        "codon_start": [],
+                        "ids": [],
+                        "CDS": [],
+                        "mRNA": [],
+                        "strand": strand,
+                        "EC_number": [],
+                        "location": (start, end),
+                        "contig": contig,
+                        "product": [],
+                        "source": source,
+                        "phase": [],
+                        "db_xref": [],
+                        "go_terms": [],
+                        "note": [],
+                        "partialStart": [],
+                        "partialStop": [],
+                        "pseudo": feature_type == "pseudogene",
+                    }
+                else:
+                    loc = Genes[ID]["location"]
+                    Genes[ID]["location"] = (min(loc[0], start), max(loc[1], end))
+            elif feature in ["mRNA", "transcript"]:
                 ID = info.get("transcript_id", None)
                 Parent = info.get("gene_id", None)
                 Name = info.get("transcript_name", None)
                 feature_type = info.get("transcript_biotype", None)
-                if feature_type and feature_type == "protein_coding":
+                if not ID or not Parent:
+                    errors["no_id" if not ID else "no_parent"].append(line)
+                    continue
+                if feature_type == "protein_coding":
                     Product = "hypothetical protein"
                     display_feature = "mRNA"
-                elif feature_type and feature_type in ["ncRNA", "tRNA"]:
+                elif feature_type in ["ncRNA", "tRNA"]:
                     display_feature = feature_type
                     Product = "hypothetical {}".format(feature_type)
                 else:
                     display_feature = feature
-                if Parent not in Genes:
-                    Genes[Parent] = {
-                        "name": Name,
-                        "type": [display_feature],
-                        "transcript": [],
-                        "cds_transcript": [],
-                        "protein": [],
-                        "5UTR": [[]],
-                        "3UTR": [[]],
-                        "codon_start": [[]],
-                        "ids": [ID],
-                        "CDS": [[]],
-                        "mRNA": [[]],
-                        "strand": strand,
-                        "location": (start, end),
-                        "contig": contig,
-                        "product": [Product],
-                        "source": source,
-                        "phase": [[]],
-                        "gene_synonym": [],
-                        "db_xref": [],
-                        "go_terms": [],
-                        "EC_number": [],
-                        "note": [],
-                        "partialStart": [False],
-                        "partialStop": [False],
-                        "pseudo": False,
-                    }
-                else:
-                    Genes[Parent]["ids"].append(ID)
-                    Genes[Parent]["mRNA"].append([])
-                    Genes[Parent]["CDS"].append([])
-                    Genes[Parent]["phase"].append([])
-                    Genes[Parent]["5UTR"].append([])
-                    Genes[Parent]["3UTR"].append([])
-                    Genes[Parent]["codon_start"].append([])
-                    Genes[Parent]["partialStart"].append(False)
-                    Genes[Parent]["partialStop"].append(False)
-                    Genes[Parent]["product"].append(Product)
-                    Genes[Parent]["db_xref"].append([])
-                    Genes[Parent]["EC_number"].append([])
-                    Genes[Parent]["gene_synonym"] += []
-                    Genes[Parent]["go_terms"].append([])
-                    Genes[Parent]["note"].append([])
-                    Genes[Parent]["type"].append(feature)
-                    # double check mRNA features are contained in gene coordinates
-                    if start < Genes[Parent]["location"][0]:
-                        Genes[Parent]["location"] = (
-                            start,
-                            Genes[Parent]["location"][1],
-                        )
-                    if end > Genes[Parent]["location"][1]:
-                        Genes[Parent]["location"] = (
-                            Genes[Parent]["location"][0],
-                            end,
-                        )
-                if ID not in idParent:
-                    idParent[ID] = Parent
-            # treat exon features (including non-standard exon types)
+                    Product = "hypothetical protein" if feature == "mRNA" else None
+                _ensure_gtf_transcript(
+                    Parent, ID, tx_type=display_feature, product=Product, name=Name
+                )
             elif feature in ["exon", "noncoding_exon", "pseudogenic_exon"]:
                 Parent = info.get("transcript_id", None)
-                if Parent and "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
-                        GeneFeature = idParent.get(p)
-                    else:
-                        GeneFeature - info.get("name", None)
+                if not Parent:
+                    continue
+                for p in [x.strip() for x in Parent.split(",") if x.strip()]:
+                    GeneFeature = idParent.get(p) or info.get("gene_id") or info.get("name")
                     if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[]],
-                                "3UTR": [[]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [],
-                                "mRNA": [[(start, end)]],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[]],
-                                "db_xref": [],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": [],
-                            }
-                        else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["mRNA"][i].append((start, end))
-            # treat codings sequence features
+                        idx = _ensure_gtf_transcript(
+                            GeneFeature,
+                            p,
+                            tx_type="mRNA",
+                            product="hypothetical protein",
+                            name=info.get("gene_name"),
+                        )
+                        Genes[GeneFeature]["mRNA"][idx].append((start, end))
             elif feature == "CDS":
-                ID = info.get("protein_id", None)
                 Parent = info.get("transcript_id", None)
-                if Parent and "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
-                        GeneFeature = idParent.get(p)
+                if not Parent:
+                    continue
+                for p in [x.strip() for x in Parent.split(",") if x.strip()]:
+                    GeneFeature = idParent.get(p) or info.get("gene_id") or info.get("name")
                     if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[]],
-                                "3UTR": [[]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [[(start, end)]],
-                                "mRNA": [],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[int(phase)]],
-                                "db_xref": [],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": [],
-                            }
-                        else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["CDS"][i].append((start, end))
-                            # add phase
-                            try:
-                                Genes[GeneFeature]["phase"][i].append(int(phase))
-                            except ValueError:
-                                Genes[GeneFeature]["phase"][i].append("?")
-            # treat 5' UTRs
-            elif feature == "five_prime_utr" or feature == "5UTR":
+                        idx = _ensure_gtf_transcript(
+                            GeneFeature,
+                            p,
+                            tx_type="mRNA",
+                            product="hypothetical protein",
+                            name=info.get("gene_name"),
+                        )
+                        Genes[GeneFeature]["CDS"][idx].append((start, end))
+                        Genes[GeneFeature]["phase"][idx].append(_safe_phase(phase))
+            elif feature in ["five_prime_utr", "5UTR"]:
                 Parent = info.get("transcript_id", None)
-                if Parent and "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
-                        GeneFeature = idParent.get(p)
+                if not Parent:
+                    continue
+                for p in [x.strip() for x in Parent.split(",") if x.strip()]:
+                    GeneFeature = idParent.get(p) or info.get("gene_id") or info.get("name")
                     if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[(start, end)]],
-                                "3UTR": [[]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [],
-                                "mRNA": [[(start, end)]],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[]],
-                                "db_xref": [],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": [],
-                            }
-                        else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["5UTR"][i].append((start, end))
-            # treat 3' UTR
-            elif feature == "three_prime_utr" or feature == "3UTR":
+                        idx = _ensure_gtf_transcript(
+                            GeneFeature,
+                            p,
+                            tx_type="mRNA",
+                            product="hypothetical protein",
+                            name=info.get("gene_name"),
+                        )
+                        Genes[GeneFeature]["5UTR"][idx].append((start, end))
+            elif feature in ["three_prime_utr", "3UTR"]:
                 Parent = info.get("transcript_id", None)
-                if Parent and "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
-                        GeneFeature = idParent.get(p)
+                if not Parent:
+                    continue
+                for p in [x.strip() for x in Parent.split(",") if x.strip()]:
+                    GeneFeature = idParent.get(p) or info.get("gene_id") or info.get("name")
                     if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[]],
-                                "3UTR": [[(start, end)]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [],
-                                "mRNA": [[(start, end)]],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[]],
-                                "db_xref": [],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": [],
-                            }
-                        else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["3UTR"][i].append((start, end))
-                # note we are ignore start_codon and stop_codon as its redudant and not needed
-    if not isinstance(gtf, io.BytesIO):
-        infile.close()
+                        idx = _ensure_gtf_transcript(
+                            GeneFeature,
+                            p,
+                            tx_type="mRNA",
+                            product="hypothetical protein",
+                            name=info.get("gene_name"),
+                        )
+                        Genes[GeneFeature]["3UTR"][idx].append((start, end))
+            elif feature == "stop_codon":
+                Parent = info.get("transcript_id", None)
+                if Parent:
+                    for p in [x.strip() for x in Parent.split(",") if x.strip()]:
+                        stop_codons.setdefault(p, []).append((contig, strand, start, end))
+    finally:
+        if should_close:
+            infile.close()
+
+    # Reconcile stop_codon rows and ensure mRNA exons exist when only CDS rows were present
+    for tx_id, gene_id in idParent.items():
+        if gene_id not in Genes:
+            continue
+        g = Genes[gene_id]
+        if tx_id not in g["ids"]:
+            continue
+        idx = g["ids"].index(tx_id)
+        if not g["mRNA"][idx] and g["CDS"][idx]:
+            g["mRNA"][idx] = list(g["CDS"][idx])
+        if tx_id in stop_codons:
+            _reconcile_stop_codons_for_transcript(g, idx, stop_codons[tx_id])
+        # Append UTR exons if transcript had only CDS+UTR rows (e.g. dict2gtf output)
+        if g["CDS"][idx]:
+            all_utrs = g["5UTR"][idx] + g["3UTR"][idx]
+            if all_utrs and len(g["mRNA"][idx]) == len(g["CDS"][idx]):
+                g["mRNA"][idx] = list(g["CDS"][idx]) + list(all_utrs)
+                loc = g["location"]
+                u_min = min(u[0] for u in all_utrs)
+                u_max = max(u[1] for u in all_utrs)
+                g["location"] = (min(loc[0], u_min), max(loc[1], u_max))
+
     return Genes, errors
 
 
 def _gtf_genemark_parser(gtf, fasta, Genes, gtf_format="genemark"):
-    # this is the default general parser to populate the dictionary
-    # idea is to go through line by line and parse the records and add to Genes dictionary
+    # Parser for GeneMark GTF (and CDS-only GTF files such as dict2gtf output)
     errors = {
         "contig_name": [],
         "columns": [],
@@ -2701,122 +2614,63 @@ def _gtf_genemark_parser(gtf, fasta, Genes, gtf_format="genemark"):
         "no_id": [],
     }
     idParent = {}
+    stop_codons = {}
     SeqRecords = fasta2headers(fasta)
-    if isinstance(gtf, io.BytesIO):
-        gtf.seek(0)
-        infile = gtf
-    else:
-        infile = zopen(gtf)
-    for line in infile:
-        if line.startswith("\n") or line.startswith("#"):
-            errors["comments"].append(line)
-            continue
-        line = line.rstrip()
-        # skip lines that aren't 9 columns
-        if not line.count("\t") == 8:
-            errors["columns"].append(line)
-            continue
-        (
-            contig,
-            source,
-            feature,
-            start,
-            end,
-            score,
-            strand,
-            phase,
-            attributes,
-        ) = line.split("\t")
-        if feature not in [
-            "gene",
-            "transcript",
-            "mRNA",
-            "exon",
-            "CDS",
-            "start_codon",
-            "stop_codon",
-            "three_prime_utr",
-            "five_prime_utr",
-            "5UTR",
-            "3UTR",
-        ]:
-            continue
-        if contig not in SeqRecords:
-            errors["contig_name"].append(line)
-            continue
-        attributes = unquote(attributes)
-        source = unquote(source)
-        if source == "GeneMark.hmm3":
-            source = "genemark"
-        feature = unquote(feature)
-        start = int(start)
-        end = int(end)
-        ID = None
-        Parent = None
-        Name = None
-        Product = None
-        GeneFeature = None
-        info = {}
-        for field in attributes.split(";"):
-            try:
-                k, v = field.rsplit(" ", 1)
-                info[k.strip()] = v.strip().replace('"', "")
-            except (IndexError, ValueError):
-                pass
-        # now we can do add to dictionary these parsed values
-        # genbank gff files are incorrect for tRNA so check if gbkey exists and make up gene on the fly
-        if feature in ["gene"]:
-            ID = info.get("gene_id", None)
-            Name = info.get("gene_name", None)
-            feature_type = info.get("gene_biotype", None)
-            if ID not in Genes:
-                if feature_type and feature_type == "pseudogene":
-                    pseudoFlag = True
-                else:
-                    pseudoFlag = False
-                Genes[ID] = {
-                    "name": Name,
-                    "type": [],
-                    "transcript": [],
-                    "cds_transcript": [],
-                    "protein": [],
-                    "5UTR": [],
-                    "3UTR": [],
-                    "gene_synonym": [],
-                    "codon_start": [],
-                    "ids": [],
-                    "CDS": [],
-                    "mRNA": [],
-                    "strand": strand,
-                    "EC_number": [],
-                    "location": (start, end),
-                    "contig": contig,
-                    "product": [],
-                    "source": source,
-                    "phase": [],
-                    "db_xref": [],
-                    "go_terms": [],
-                    "note": [],
-                    "partialStart": [],
-                    "partialStop": [],
-                    "pseudo": pseudoFlag,
-                }
-            else:
-                if start < Genes[ID]["location"][0]:
-                    Genes[ID]["location"] = (start, Genes[ID]["location"][1])
-                if end > Genes[ID]["location"][1]:
-                    Genes[ID]["location"] = (Genes[ID]["location"][0], end)
-        else:
-            if feature in ["mRNA", "transcript"]:
-                ID = info.get("transcript_id", None)
-                Parent = info.get("gene_id", None)
-                Name = info.get("transcript_name", None)
-                feature_type = info.get("transcript_biotype", None)
-                Product = "hypothetical protein"
-                display_feature = "mRNA"
-                if Parent not in Genes:
-                    Genes[Parent] = {
-                        "name": Name,
+    infile, should_close = _open_input_stream(gtf)
+    try:
+        for line in infile:
+            line = _decode_line(line)
+            if line.startswith("##FASTA"):
+                break
+            if line.startswith("\n") or line.startswith("\r\n") or line.startswith("#"):
+                continue
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            if not line.count("\t") == 8:
+                errors["columns"].append(line)
+                continue
+            (
+                contig,
+                source,
+                feature,
+                start,
+                end,
+                score,
+                strand,
+                phase,
+                attributes,
+            ) = line.split("\t")
+            source = unquote(source)
+            if source == "GeneMark.hmm3":
+                source = "genemark"
+            feature = unquote(feature)
+            if feature not in [
+                "gene",
+                "transcript",
+                "mRNA",
+                "exon",
+                "CDS",
+                "start_codon",
+                "stop_codon",
+                "three_prime_utr",
+                "five_prime_utr",
+                "5UTR",
+                "3UTR",
+            ]:
+                continue
+            if contig not in SeqRecords:
+                errors["contig_name"].append(line)
+                continue
+            start = int(start)
+            end = int(end)
+            info = _parse_gtf_attributes(attributes)
+
+            def _ensure_gm_transcript(gene_id, tx_id, display_feature="mRNA", name=None):
+                product = "hypothetical protein"
+                if gene_id not in Genes:
+                    Genes[gene_id] = {
+                        "name": name,
                         "type": [display_feature],
                         "transcript": [],
                         "cds_transcript": [],
@@ -2824,112 +2678,162 @@ def _gtf_genemark_parser(gtf, fasta, Genes, gtf_format="genemark"):
                         "5UTR": [[]],
                         "3UTR": [[]],
                         "codon_start": [[]],
-                        "ids": [ID],
+                        "ids": [tx_id],
                         "CDS": [[]],
                         "mRNA": [[]],
                         "strand": strand,
                         "location": (start, end),
                         "contig": contig,
-                        "product": [Product],
+                        "product": [product],
                         "source": source,
                         "phase": [[]],
                         "gene_synonym": [],
-                        "db_xref": [],
-                        "go_terms": [],
-                        "EC_number": [],
-                        "note": [],
+                        "db_xref": [[]],
+                        "go_terms": [[]],
+                        "EC_number": [[]],
+                        "note": [[]],
                         "partialStart": [False],
                         "partialStop": [False],
                         "pseudo": False,
                     }
+                    idParent[tx_id] = gene_id
+                    return 0
+                if tx_id not in Genes[gene_id]["ids"]:
+                    Genes[gene_id]["ids"].append(tx_id)
+                    Genes[gene_id]["mRNA"].append([])
+                    Genes[gene_id]["CDS"].append([])
+                    Genes[gene_id]["phase"].append([])
+                    Genes[gene_id]["5UTR"].append([])
+                    Genes[gene_id]["3UTR"].append([])
+                    Genes[gene_id]["codon_start"].append([])
+                    Genes[gene_id]["partialStart"].append(False)
+                    Genes[gene_id]["partialStop"].append(False)
+                    Genes[gene_id]["product"].append(product)
+                    Genes[gene_id]["db_xref"].append([])
+                    Genes[gene_id]["EC_number"].append([])
+                    Genes[gene_id]["go_terms"].append([])
+                    Genes[gene_id]["note"].append([])
+                    Genes[gene_id]["type"].append(display_feature)
+                    idParent[tx_id] = gene_id
+                loc = Genes[gene_id].get("location")
+                if loc is None:
+                    Genes[gene_id]["location"] = (start, end)
                 else:
-                    Genes[Parent]["ids"].append(ID)
-                    Genes[Parent]["mRNA"].append([])
-                    Genes[Parent]["CDS"].append([])
-                    Genes[Parent]["phase"].append([])
-                    Genes[Parent]["5UTR"].append([])
-                    Genes[Parent]["3UTR"].append([])
-                    Genes[Parent]["codon_start"].append([])
-                    Genes[Parent]["partialStart"].append(False)
-                    Genes[Parent]["partialStop"].append(False)
-                    Genes[Parent]["product"].append(Product)
-                    Genes[Parent]["db_xref"].append([])
-                    Genes[Parent]["EC_number"].append([])
-                    Genes[Parent]["gene_synonym"] += []
-                    Genes[Parent]["go_terms"].append([])
-                    Genes[Parent]["note"].append([])
-                    Genes[Parent]["type"].append(feature)
-                    # double check mRNA features are contained in gene coordinates
-                    if start < Genes[Parent]["location"][0]:
-                        Genes[Parent]["location"] = (
-                            start,
-                            Genes[Parent]["location"][1],
-                        )
-                    if end > Genes[Parent]["location"][1]:
-                        Genes[Parent]["location"] = (
-                            Genes[Parent]["location"][0],
-                            end,
-                        )
-                if ID not in idParent:
-                    idParent[ID] = Parent
-            # treat codings sequence features
+                    Genes[gene_id]["location"] = (min(loc[0], start), max(loc[1], end))
+                return Genes[gene_id]["ids"].index(tx_id)
+
+            if feature == "gene":
+                ID = info.get("gene_id", None)
+                Name = info.get("gene_name", None)
+                feature_type = info.get("gene_biotype", None)
+                if not ID:
+                    errors["no_id"].append(line)
+                    continue
+                if ID not in Genes:
+                    Genes[ID] = {
+                        "name": Name,
+                        "type": [],
+                        "transcript": [],
+                        "cds_transcript": [],
+                        "protein": [],
+                        "5UTR": [],
+                        "3UTR": [],
+                        "gene_synonym": [],
+                        "codon_start": [],
+                        "ids": [],
+                        "CDS": [],
+                        "mRNA": [],
+                        "strand": strand,
+                        "EC_number": [],
+                        "location": (start, end),
+                        "contig": contig,
+                        "product": [],
+                        "source": source,
+                        "phase": [],
+                        "db_xref": [],
+                        "go_terms": [],
+                        "note": [],
+                        "partialStart": [],
+                        "partialStop": [],
+                        "pseudo": feature_type == "pseudogene",
+                    }
+                else:
+                    loc = Genes[ID]["location"]
+                    Genes[ID]["location"] = (min(loc[0], start), max(loc[1], end))
+            elif feature in ["mRNA", "transcript"]:
+                ID = info.get("transcript_id", None)
+                Parent = info.get("gene_id", None)
+                Name = info.get("transcript_name", None)
+                if not ID or not Parent:
+                    errors["no_id" if not ID else "no_parent"].append(line)
+                    continue
+                _ensure_gm_transcript(Parent, ID, display_feature="mRNA", name=Name)
             elif feature == "CDS":
-                ID = info.get("protein_id", None)
                 Parent = info.get("transcript_id", None)
-                if "," in Parent:
-                    parents = Parent.split(",")
-                else:
-                    parents = [Parent]
-                for p in parents:
-                    if p in idParent:
-                        GeneFeature = idParent.get(p)
+                if not Parent:
+                    continue
+                for p in [x.strip() for x in Parent.split(",") if x.strip()]:
+                    GeneFeature = idParent.get(p) or info.get("gene_id")
                     if GeneFeature:
-                        if GeneFeature not in Genes:
-                            Genes[GeneFeature] = {
-                                "name": Name,
-                                "type": [],
-                                "transcript": [],
-                                "cds_transcript": [],
-                                "protein": [],
-                                "5UTR": [[]],
-                                "3UTR": [[]],
-                                "codon_start": [[]],
-                                "ids": [p],
-                                "CDS": [[(start, end)]],
-                                "mRNA": [],
-                                "strand": strand,
-                                "location": None,
-                                "contig": contig,
-                                "product": [],
-                                "source": source,
-                                "phase": [[int(phase)]],
-                                "db_xref": [],
-                                "go_terms": [],
-                                "EC_number": [],
-                                "note": [],
-                                "partialStart": [False],
-                                "partialStop": [False],
-                                "pseudo": False,
-                                "gene_synonym": [],
-                            }
-                        else:
-                            # determine which transcript this is get index from id
-                            i = Genes[GeneFeature]["ids"].index(p)
-                            Genes[GeneFeature]["CDS"][i].append((start, end))
-                            Genes[GeneFeature]["mRNA"][i].append((start, end))
-                            # add phase
-                            try:
-                                Genes[GeneFeature]["phase"][i].append(int(phase))
-                            except ValueError:
-                                Genes[GeneFeature]["phase"][i].append("?")
-    if not isinstance(gtf, io.BytesIO):
-        infile.close()
+                        idx = _ensure_gm_transcript(
+                            GeneFeature, p, display_feature="mRNA", name=info.get("transcript_name")
+                        )
+                        Genes[GeneFeature]["CDS"][idx].append((start, end))
+                        Genes[GeneFeature]["mRNA"][idx].append((start, end))
+                        Genes[GeneFeature]["phase"][idx].append(_safe_phase(phase))
+            elif feature in ["five_prime_utr", "5UTR"]:
+                Parent = info.get("transcript_id", None)
+                if not Parent:
+                    continue
+                for p in [x.strip() for x in Parent.split(",") if x.strip()]:
+                    GeneFeature = idParent.get(p) or info.get("gene_id")
+                    if GeneFeature:
+                        idx = _ensure_gm_transcript(
+                            GeneFeature, p, display_feature="mRNA", name=info.get("transcript_name")
+                        )
+                        Genes[GeneFeature]["5UTR"][idx].append((start, end))
+            elif feature in ["three_prime_utr", "3UTR"]:
+                Parent = info.get("transcript_id", None)
+                if not Parent:
+                    continue
+                for p in [x.strip() for x in Parent.split(",") if x.strip()]:
+                    GeneFeature = idParent.get(p) or info.get("gene_id")
+                    if GeneFeature:
+                        idx = _ensure_gm_transcript(
+                            GeneFeature, p, display_feature="mRNA", name=info.get("transcript_name")
+                        )
+                        Genes[GeneFeature]["3UTR"][idx].append((start, end))
+            elif feature == "stop_codon":
+                Parent = info.get("transcript_id", None)
+                if Parent:
+                    for p in [x.strip() for x in Parent.split(",") if x.strip()]:
+                        stop_codons.setdefault(p, []).append((contig, strand, start, end))
+    finally:
+        if should_close:
+            infile.close()
+
+    for tx_id, gene_id in idParent.items():
+        if gene_id not in Genes:
+            continue
+        g = Genes[gene_id]
+        if tx_id not in g["ids"]:
+            continue
+        idx = g["ids"].index(tx_id)
+        if tx_id in stop_codons:
+            _reconcile_stop_codons_for_transcript(g, idx, stop_codons[tx_id])
+        all_utrs = g["5UTR"][idx] + g["3UTR"][idx]
+        if all_utrs and len(g["mRNA"][idx]) == len(g["CDS"][idx]):
+            g["mRNA"][idx] = list(g["CDS"][idx]) + list(all_utrs)
+            loc = g["location"]
+            u_min = min(u[0] for u in all_utrs)
+            u_max = max(u[1] for u in all_utrs)
+            g["location"] = (min(loc[0], u_min), max(loc[1], u_max))
+
     return Genes, errors
 
 
 def _gtf_jgi_parser(gtf, fasta, Genes, gtf_format="jgi"):
-    # this is a custom parser for old gff/gtf JGI format (stupid).
-    # idea is to go through line by line and parse the records and add to Genes dictionary
+    # Parser for legacy JGI GTF format preserving distinct isoforms per transcriptId/proteinId
     errors = {
         "contig_name": [],
         "columns": [],
@@ -2938,150 +2842,139 @@ def _gtf_jgi_parser(gtf, fasta, Genes, gtf_format="jgi"):
         "no_parent": [],
         "no_id": [],
     }
+    tx_index_map = {}  # {(gene_id, tx_key): transcript_idx}
     SeqRecords = fasta2headers(fasta)
-    if isinstance(gtf, io.BytesIO):
-        gtf.seek(0)
-        infile = gtf
-    else:
-        infile = zopen(gtf)
-    for line in infile:
-        if line.startswith("\n") or line.startswith("#"):
-            errors["comments"].append(line)
-            continue
-        line = line.rstrip()
-        # skip lines that aren't 9 columns
-        if not line.count("\t") == 8:
-            errors["columns"].append(line)
-            continue
-        (
-            contig,
-            source,
-            feature,
-            start,
-            end,
-            score,
-            strand,
-            phase,
-            attributes,
-        ) = line.split("\t")
-        if feature not in [
-            "exon",
-            "CDS",
-        ]:
-            continue
-        if contig not in SeqRecords:
-            errors["contig_name"].append(line)
-            continue
-        attributes = unquote(attributes)
-        source = unquote(source)
-        feature = unquote(feature)
-        start = int(start)
-        end = int(end)
-        ID = None
-        Parent = None
-        info = {}
-        for field in attributes.split(";"):
-            try:
-                k, v = field.rsplit(" ", 1)
-                info[k.strip()] = v.strip().replace('"', "")
-            except (IndexError, ValueError):
-                pass
-        # we can get the ID
-        ID = info.get("name", None)
-        if ID is None:
-            ID = info.get("gene_name", None)
-        if ID is None:
-            continue
-        # now we can do add to dictionary these parsed values
-        # genbank gff files are incorrect for tRNA so check if gbkey exists and make up gene on the fly
-        if feature in ["exon"]:
-            Parent = info.get("transcriptId", None)
-            if Parent is None:
-                Parent = info.get("transcript_id", None)
+    infile, should_close = _open_input_stream(gtf)
+    try:
+        for line in infile:
+            line = _decode_line(line)
+            if line.startswith("##FASTA"):
+                break
+            if line.startswith("\n") or line.startswith("\r\n") or line.startswith("#"):
+                continue
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            if not line.count("\t") == 8:
+                errors["columns"].append(line)
+                continue
+            (
+                contig,
+                source,
+                feature,
+                start,
+                end,
+                score,
+                strand,
+                phase,
+                attributes,
+            ) = line.split("\t")
+            source = unquote(source)
+            feature = unquote(feature)
+            if feature not in [
+                "exon",
+                "CDS",
+            ]:
+                continue
+            if contig not in SeqRecords:
+                errors["contig_name"].append(line)
+                continue
+            start = int(start)
+            end = int(end)
+            info = _parse_gtf_attributes(attributes)
+            ID = info.get("name", None)
+            if ID is None:
+                ID = info.get("gene_name", None)
+            if ID is None:
+                continue
+            if feature == "exon":
+                Parent = info.get("transcriptId", None)
+                if Parent is None:
+                    Parent = info.get("transcript_id", None)
+            else:
+                Parent = info.get("proteinId", None)
+                if Parent is None:
+                    Parent = info.get("protein_id", None)
             if Parent is None:
                 continue
+            tx_key = (ID, str(Parent))
             if ID not in Genes:
+                tx_id = f"{ID}-T1"
                 Genes[ID] = {
                     "name": None,
-                    "type": [],
+                    "type": ["mRNA" if feature == "CDS" else None],
                     "transcript": [],
                     "cds_transcript": [],
                     "protein": [],
                     "5UTR": [[]],
                     "3UTR": [[]],
                     "gene_synonym": [],
-                    "codon_start": [],
-                    "ids": [f"{ID}-T1"],
-                    "CDS": [[]],
-                    "mRNA": [[(start, end)]],
+                    "codon_start": [[]],
+                    "ids": [tx_id],
+                    "CDS": [[(start, end)] if feature == "CDS" else []],
+                    "mRNA": [[(start, end)] if feature == "exon" else []],
                     "strand": strand,
                     "EC_number": [[]],
                     "location": (start, end),
                     "contig": contig,
-                    "product": [],
+                    "product": ["hypothetical protein" if feature == "CDS" else None],
                     "source": source,
-                    "phase": [[]],
+                    "phase": [[_safe_phase(phase)] if feature == "CDS" else []],
                     "db_xref": [[]],
                     "go_terms": [[]],
                     "note": [[]],
-                    "partialStart": [],
-                    "partialStop": [],
+                    "partialStart": [False],
+                    "partialStop": [False],
                     "pseudo": False,
                 }
+                tx_index_map[tx_key] = 0
             else:
-                if start < Genes[ID]["location"][0]:
-                    Genes[ID]["location"] = (start, Genes[ID]["location"][1])
-                if end > Genes[ID]["location"][1]:
-                    Genes[ID]["location"] = (Genes[ID]["location"][0], end)
-                Genes[ID]["mRNA"][0].append((start, end))
-        else:  # then its a CDS feature
-            Parent = info.get("proteinId", None)
-            if Parent is None:
-                Parent = info.get("protein_id", None)
-            if Parent is None:
-                continue
-            if ID not in Genes:
-                Genes[ID] = {
-                    "name": None,
-                    "type": ["mRNA"],
-                    "transcript": [],
-                    "cds_transcript": [],
-                    "protein": [],
-                    "5UTR": [[]],
-                    "3UTR": [[]],
-                    "gene_synonym": [],
-                    "codon_start": [],
-                    "ids": [f"{ID}-T1"],
-                    "CDS": [[(start, end)]],
-                    "mRNA": [[(start, end)]],
-                    "strand": strand,
-                    "EC_number": [[]],
-                    "location": (start, end),
-                    "contig": contig,
-                    "product": ["hypothetical protein"],
-                    "source": source,
-                    "phase": [[int(phase)]],
-                    "db_xref": [[]],
-                    "go_terms": [[]],
-                    "note": [[]],
-                    "partialStart": [],
-                    "partialStop": [],
-                    "pseudo": False,
-                }
-            else:
-                Genes[ID]["CDS"][0].append((start, end))
-                if len(Genes[ID]["type"]) == 0:
-                    Genes[ID]["type"].append("mRNA")
-                if len(Genes[ID]["product"]) == 0:
-                    Genes[ID]["product"].append("hypothetical protein")
-                # add phase
-                try:
-                    Genes[ID]["phase"][0].append(int(phase))
-                except ValueError:
-                    Genes[ID]["phase"][0].append("?")
+                if tx_key not in tx_index_map:
+                    idx = len(Genes[ID]["ids"])
+                    tx_id = f"{ID}-T{idx + 1}"
+                    Genes[ID]["ids"].append(tx_id)
+                    Genes[ID]["type"].append("mRNA" if feature == "CDS" else None)
+                    Genes[ID]["5UTR"].append([])
+                    Genes[ID]["3UTR"].append([])
+                    Genes[ID]["codon_start"].append([])
+                    Genes[ID]["CDS"].append([])
+                    Genes[ID]["mRNA"].append([])
+                    Genes[ID]["EC_number"].append([])
+                    Genes[ID]["product"].append(
+                        "hypothetical protein" if feature == "CDS" else None
+                    )
+                    Genes[ID]["phase"].append([])
+                    Genes[ID]["db_xref"].append([])
+                    Genes[ID]["go_terms"].append([])
+                    Genes[ID]["note"].append([])
+                    Genes[ID]["partialStart"].append(False)
+                    Genes[ID]["partialStop"].append(False)
+                    tx_index_map[tx_key] = idx
+                idx = tx_index_map[tx_key]
+                loc = Genes[ID]["location"]
+                Genes[ID]["location"] = (min(loc[0], start), max(loc[1], end))
+                if feature == "exon":
+                    Genes[ID]["mRNA"][idx].append((start, end))
+                else:
+                    Genes[ID]["CDS"][idx].append((start, end))
+                    Genes[ID]["type"][idx] = "mRNA"
+                    if not Genes[ID]["product"][idx]:
+                        Genes[ID]["product"][idx] = "hypothetical protein"
+                    Genes[ID]["phase"][idx].append(_safe_phase(phase))
+    finally:
+        if should_close:
+            infile.close()
 
-    if not isinstance(gtf, io.BytesIO):
-        infile.close()
+    # Finalize JGI transcripts: copy CDS to mRNA when no exons present; mark exon-only as ncRNA
+    for gene_data in Genes.values():
+        for idx in range(len(gene_data["ids"])):
+            if not gene_data["mRNA"][idx] and gene_data["CDS"][idx]:
+                gene_data["mRNA"][idx] = list(gene_data["CDS"][idx])
+            if gene_data["type"][idx] is None:
+                gene_data["type"][idx] = "ncRNA"
+                if gene_data["product"][idx] is None:
+                    gene_data["product"][idx] = "hypothetical ncRNA"
+
     return Genes, errors
 
 
@@ -3095,73 +2988,53 @@ def gtf2dict(
     gtf_format="auto",
     logger=sys.stderr.write,
 ):
-    """Convert GTF and FASTA to standardized GFFtk dictionary format.
-
-    Annotation file in GTF format and genome FASTA file are parsed. The result is a dictionary that is keyed
-    by locus_tag (gene name) and the value is a nested dictionary containing feature information.
-
-    Parameters
-    ----------
-    gtf : filename : str
-        annotation text file in GTF format
-    fasta : filename : str
-        genome text file in FASTA format
-    annotation : dict of str
-        existing annotation dictionary
-    table : int, default=1
-        codon table [1]
-    debug : bool, default=False
-        print debug information to stderr
-    gap_filter : bool, default=False
-        remove gene models that span gaps in sequence
-    logger : handle, default=sys.stderr.write
-        where to log messages to
-
-    Returns
-    -------
-    annotation : dict of dict
-        standardized annotation dictionary (OrderedDict) keyed by locus_tag
-
-    """
-
-    # some logic here to predict format eventually
-
+    """Convert GTF and FASTA to standardized GFFtk dictionary format."""
     if not annotation:
         annotation = {}
-    # parser format
+    if hasattr(logger, "info"):
+        log = logger.info
+    elif callable(logger):
+        log = logger
+    else:
+        log = sys.stderr.write
+
     if gtf_format == "auto":
         gtf_parser, _format = _detect_gtf_format(gtf)
-        _format = "default"
     elif gtf_format == "genemark":
         gtf_parser = _gtf_genemark_parser
         _format = "genemark"
+    elif gtf_format == "jgi":
+        gtf_parser = _gtf_jgi_parser
+        _format = "jgi"
+    else:
+        gtf_parser = _gtf_default_parser
+        _format = "default"
+
     annotation, parse_errors = gtf_parser(gtf, fasta, annotation, gtf_format=_format)
     SeqRecords = fasta2dict(fasta)
     if debug:
         for err, err_v in parse_errors.items():
-            if len(err_v) > 0:  # then tell user
+            if len(err_v) > 0:
                 if err == "comments":
                     continue
                 if err == "unparsed_attributes":
                     print_errors = list(err_v)
-                    logger(
+                    log(
                         "Found {} attribute keys that were not parsed: {}\n".format(
                             len(err_v), print_errors
                         )
                     )
                 else:
-                    logger(
-                        "Found {} errors in {}: showing 10 randomly generated lines/records\n".format(
+                    log(
+                        "Found {} errors in {}: showing up to 10 randomly selected lines/records\n".format(
                             len(err_v), err
                         )
                     )
-                    print_errors = random.sample(err_v, 10)
-                    logger("{}\n".format("\n".join(print_errors)))
-    if debug:
-        logger(
+                    print_errors = random.sample(err_v, min(10, len(err_v)))
+                    log("{}\n".format("\n".join(print_errors)))
+        log(
             "Parsed {} contigs containing {} gene models\n".format(len(SeqRecords), len(annotation))
         )
-    # loop through and make sure CDS and exons are properly sorted and codon_start is correct, translate to protein space
     annotation = validate_models(
         annotation, SeqRecords, logger=logger, table=table, gap_filter=gap_filter
     )
@@ -3243,7 +3116,13 @@ def gff2dict(
     if _format == "ncbi":  # clean up identifer names
         annotation = _clean_ncbi_names(annotation)
     if _format == "alignment":
-        annotation = _longest_orf(annotation, SeqRecords)
+        annotation = _longest_orf(annotation, SeqRecords, table=table)
+    if hasattr(logger, "info"):
+        log = logger.info
+    elif callable(logger):
+        log = logger
+    else:
+        log = sys.stderr.write
     if debug:
         for err, err_v in parse_errors.items():
             if len(err_v) > 0:  # then tell user
@@ -3251,21 +3130,21 @@ def gff2dict(
                     continue
                 if err == "unparsed_attributes":
                     print_errors = list(err_v)
-                    logger(
+                    log(
                         "Found {} attribute keys that were not parsed: {}\n".format(
                             len(err_v), print_errors
                         )
                     )
                 else:
-                    logger(
+                    log(
                         "Found {} errors in {}: showing 10 randomly generated lines/records\n".format(
                             len(err_v), err
                         )
                     )
                     print_errors = random.sample(err_v, min(10, len(err_v)))
-                    logger("{}\n".format("\n".join(print_errors)))
+                    log("{}\n".format("\n".join(print_errors)))
     if debug:
-        logger(
+        log(
             "Parsed {} contigs containing {} gene models\n".format(len(SeqRecords), len(annotation))
         )
     # loop through and make sure CDS and exons are properly sorted and codon_start is correct, translate to protein space
@@ -3328,261 +3207,262 @@ def dict2gff3(infile, output=False, debug=False, source=False, newline=False, ur
             gffout = copen(output, mopen)
     else:
         gffout = sys.stdout
-    gffout.write("##gff-version 3\n")
-    for k, v in list(sortedGenes.items()):
-        genefeature = "gene"
-        if "pseudo" in v:
-            if v["pseudo"]:
-                genefeature = "pseudogene"
-        # option to update/modify/change the source
-        if source:
-            new_source = source
-        else:
-            new_source = v["source"]
-        if v["name"]:
-            if "gene_synonym" in v and len(v["gene_synonym"]) > 0:
-                gffout.write(
-                    "{:}\t{:}\t{:}\t{:}\t{:}\t.\t{:}\t.\tID={:};Name={:};Alias={:};\n".format(
-                        v["contig"],
-                        new_source,
-                        genefeature,
-                        v["location"][0],
-                        v["location"][1],
-                        v["strand"],
-                        k,
-                        v["name"],
-                        ",".join(v["gene_synonym"]),
-                    )
-                )
+    try:
+        gffout.write("##gff-version 3\n")
+        for k, v in list(sortedGenes.items()):
+            genefeature = "gene"
+            if "pseudo" in v:
+                if v["pseudo"]:
+                    genefeature = "pseudogene"
+            # option to update/modify/change the source
+            if source:
+                new_source = source
             else:
-                gffout.write(
-                    "{:}\t{:}\t{:}\t{:}\t{:}\t.\t{:}\t.\tID={:};Name={:};\n".format(
-                        v["contig"],
-                        new_source,
-                        genefeature,
-                        v["location"][0],
-                        v["location"][1],
-                        v["strand"],
-                        k,
-                        v["name"],
+                new_source = v["source"]
+            if v["name"]:
+                if "gene_synonym" in v and len(v["gene_synonym"]) > 0:
+                    gffout.write(
+                        "{:}\t{:}\t{:}\t{:}\t{:}\t.\t{:}\t.\tID={:};Name={:};Alias={:};\n".format(
+                            v["contig"],
+                            new_source,
+                            genefeature,
+                            v["location"][0],
+                            v["location"][1],
+                            v["strand"],
+                            k,
+                            v["name"],
+                            ",".join(v["gene_synonym"]),
+                        )
                     )
-                )
-        else:
-            if "gene_synonym" in v and len(v["gene_synonym"]) > 0:
-                gffout.write(
-                    "{:}\t{:}\t{:}\t{:}\t{:}\t.\t{:}\t.\tID={:};Alias={:};\n".format(
-                        v["contig"],
-                        new_source,
-                        genefeature,
-                        v["location"][0],
-                        v["location"][1],
-                        v["strand"],
-                        k,
-                        ",".join(v["gene_synonym"]),
+                else:
+                    gffout.write(
+                        "{:}\t{:}\t{:}\t{:}\t{:}\t.\t{:}\t.\tID={:};Name={:};\n".format(
+                            v["contig"],
+                            new_source,
+                            genefeature,
+                            v["location"][0],
+                            v["location"][1],
+                            v["strand"],
+                            k,
+                            v["name"],
+                        )
                     )
-                )
             else:
-                gffout.write(
-                    "{:}\t{:}\t{:}\t{:}\t{:}\t.\t{:}\t.\tID={:};\n".format(
-                        v["contig"],
-                        new_source,
-                        genefeature,
-                        v["location"][0],
-                        v["location"][1],
-                        v["strand"],
-                        k,
+                if "gene_synonym" in v and len(v["gene_synonym"]) > 0:
+                    gffout.write(
+                        "{:}\t{:}\t{:}\t{:}\t{:}\t.\t{:}\t.\tID={:};Alias={:};\n".format(
+                            v["contig"],
+                            new_source,
+                            genefeature,
+                            v["location"][0],
+                            v["location"][1],
+                            v["strand"],
+                            k,
+                            ",".join(v["gene_synonym"]),
+                        )
                     )
-                )
+                else:
+                    gffout.write(
+                        "{:}\t{:}\t{:}\t{:}\t{:}\t.\t{:}\t.\tID={:};\n".format(
+                            v["contig"],
+                            new_source,
+                            genefeature,
+                            v["location"][0],
+                            v["location"][1],
+                            v["strand"],
+                            k,
+                        )
+                    )
 
-        for i in range(0, len(v["ids"])):
-            # make sure coordinates are sorted
-            if v["strand"] == "+":
-                sortedExons = sorted(v["mRNA"][i], key=lambda tup: tup[0])
-                if v["type"][i] == "mRNA":
-                    sortedCDS = sorted(v["CDS"][i], key=lambda tup: tup[0])
-                if "5UTR" in v and v["5UTR"][i]:
-                    sortedFive = sorted(v["5UTR"][i], key=lambda tup: tup[0])
-                if "3UTR" in v and v["3UTR"][i]:
-                    sortedThree = sorted(v["3UTR"][i], key=lambda tup: tup[0])
-            else:
-                sortedExons = sorted(v["mRNA"][i], key=lambda tup: tup[0], reverse=True)
-                if v["type"][i] == "mRNA":
-                    sortedCDS = sorted(v["CDS"][i], key=lambda tup: tup[0], reverse=True)
-                if "5UTR" in v and v["5UTR"][i]:
-                    sortedFive = sorted(v["5UTR"][i], key=lambda tup: tup[0], reverse=True)
-                if "3UTR" in v and v["3UTR"][i]:
-                    sortedThree = sorted(v["3UTR"][i], key=lambda tup: tup[0], reverse=True)
-            # build extra annotations for each transcript if applicable
-            extraAnnotations = ""
-            if "gene_synonym" in v and len(v["gene_synonym"]) > 0:
-                extraAnnotations = extraAnnotations + "Alias={:};".format(
-                    ",".join(v["gene_synonym"])
-                )
-            if len(v["go_terms"][i]) > 0:
-                go_annotations = simplifyGO(v["go_terms"][i])
-                extraAnnotations = extraAnnotations + "Ontology_term={:};".format(
-                    ",".join(go_annotations)
-                )
-            if len(v["db_xref"][i]) > 0:
-                extraAnnotations = extraAnnotations + "Dbxref={:};".format(
-                    ",".join(v["db_xref"][i])
-                )
-            if "EC_number" in v and len(v["EC_number"][i]) > 0:
-                extraAnnotations = extraAnnotations + "EC_number={:};".format(
-                    ",".join(v["EC_number"][i])
-                )
-            if len(v["note"][i]) > 0:
-                CleanedNote = (
-                    []
-                )  # need to make sure no commas or semi-colons in these data else will cause problems in parsing GFF3 output downstream
-                for x in v["note"][i]:
-                    if ";" in x:
-                        x = x.replace(";", ".")
-                    if ":" in x:
-                        base, values = x.split(":", 1)
-                        if "," not in values:
-                            CleanedNote.append(base + ":" + values)
-                        elif " " not in values:
-                            for y in values.split(","):
-                                CleanedNote.append(base + ":" + y)
+            for i in range(0, len(v["ids"])):
+                # make sure coordinates are sorted
+                if v["strand"] == "+":
+                    sortedExons = sorted(v["mRNA"][i], key=lambda tup: tup[0])
+                    if v["type"][i] == "mRNA":
+                        sortedCDS = sorted(v["CDS"][i], key=lambda tup: tup[0])
+                    if "5UTR" in v and v["5UTR"][i]:
+                        sortedFive = sorted(v["5UTR"][i], key=lambda tup: tup[0])
+                    if "3UTR" in v and v["3UTR"][i]:
+                        sortedThree = sorted(v["3UTR"][i], key=lambda tup: tup[0])
+                else:
+                    sortedExons = sorted(v["mRNA"][i], key=lambda tup: tup[0], reverse=True)
+                    if v["type"][i] == "mRNA":
+                        sortedCDS = sorted(v["CDS"][i], key=lambda tup: tup[0], reverse=True)
+                    if "5UTR" in v and v["5UTR"][i]:
+                        sortedFive = sorted(v["5UTR"][i], key=lambda tup: tup[0], reverse=True)
+                    if "3UTR" in v and v["3UTR"][i]:
+                        sortedThree = sorted(v["3UTR"][i], key=lambda tup: tup[0], reverse=True)
+                # build extra annotations for each transcript if applicable
+                extraAnnotations = ""
+                if "gene_synonym" in v and len(v["gene_synonym"]) > 0:
+                    extraAnnotations = extraAnnotations + "Alias={:};".format(
+                        ",".join(v["gene_synonym"])
+                    )
+                if len(v["go_terms"][i]) > 0:
+                    go_annotations = simplifyGO(v["go_terms"][i])
+                    extraAnnotations = extraAnnotations + "Ontology_term={:};".format(
+                        ",".join(go_annotations)
+                    )
+                if len(v["db_xref"][i]) > 0:
+                    extraAnnotations = extraAnnotations + "Dbxref={:};".format(
+                        ",".join(v["db_xref"][i])
+                    )
+                if "EC_number" in v and len(v["EC_number"][i]) > 0:
+                    extraAnnotations = extraAnnotations + "EC_number={:};".format(
+                        ",".join(v["EC_number"][i])
+                    )
+                if len(v["note"][i]) > 0:
+                    CleanedNote = []
+                    for x in v["note"][i]:
+                        if ";" in x:
+                            x = x.replace(";", ".")
+                        if ":" in x:
+                            base, values = x.split(":", 1)
+                            if "," not in values:
+                                CleanedNote.append(base + ":" + values)
+                            elif " " not in values:
+                                for y in values.split(","):
+                                    CleanedNote.append(base + ":" + y)
+                            else:
+                                CleanedNote.append(base + ":" + values.replace(",", ""))
                         else:
-                            CleanedNote.append(base + ":" + values.replace(",", ""))
-                    else:
-                        CleanedNote.append(x.replace(",", ""))
-                extraAnnotations = extraAnnotations + "Note={:};".format(",".join(CleanedNote))
-            # Calculate mRNA boundaries from exon coordinates for this transcript
-            if v["mRNA"][i] and len(v["mRNA"][i]) > 0:
-                # Use actual exon coordinates to determine mRNA boundaries
-                try:
-                    mrna_start = min(coord[0] for coord in v["mRNA"][i] if len(coord) >= 2)
-                    mrna_end = max(coord[1] for coord in v["mRNA"][i] if len(coord) >= 2)
-                except (ValueError, TypeError):
-                    # Fallback if coordinate calculation fails
+                            CleanedNote.append(x.replace(",", ""))
+                    extraAnnotations = extraAnnotations + "Note={:};".format(",".join(CleanedNote))
+                # Calculate mRNA boundaries from exon coordinates for this transcript
+                if v["mRNA"][i] and len(v["mRNA"][i]) > 0:
+                    try:
+                        mrna_start = min(coord[0] for coord in v["mRNA"][i] if len(coord) >= 2)
+                        mrna_end = max(coord[1] for coord in v["mRNA"][i] if len(coord) >= 2)
+                    except (ValueError, TypeError):
+                        mrna_start = v["location"][0]
+                        mrna_end = v["location"][1]
+                else:
                     mrna_start = v["location"][0]
                     mrna_end = v["location"][1]
-            else:
-                # Fallback to gene location if no exons
-                mrna_start = v["location"][0]
-                mrna_end = v["location"][1]
 
-            # Apply URL encoding if requested
-            product_value = v["product"][i]
-            extra_annotations = extraAnnotations
-            if url_encode:
-                product_value = quote(str(product_value), safe="")
-                # URL encode values in extraAnnotations while preserving structure
-                if extra_annotations:
-                    # Split by semicolons, encode values after equals signs
-                    encoded_parts = []
-                    for part in extra_annotations.split(";"):
-                        if "=" in part and part.strip():
-                            key, value = part.split("=", 1)
-                            encoded_value = quote(str(value), safe="")
-                            encoded_parts.append(f"{key}={encoded_value}")
-                        elif part.strip():
-                            encoded_parts.append(part)
-                    extra_annotations = ";".join(encoded_parts)
+                product_value = v["product"][i]
+                extra_annotations = extraAnnotations
+                if url_encode:
+                    if product_value is not None:
+                        product_value = quote(str(product_value), safe="")
+                    if extra_annotations:
+                        encoded_parts = []
+                        for part in extra_annotations.split(";"):
+                            if "=" in part and part.strip():
+                                key, value = part.split("=", 1)
+                                encoded_value = ",".join(
+                                    quote(str(item), safe="") for item in value.split(",")
+                                )
+                                encoded_parts.append(f"{key}={encoded_value}")
+                            elif part.strip():
+                                encoded_parts.append(part)
+                        extra_annotations = ";".join(encoded_parts) + ";"
 
-            # now write mRNA feature
-            gffout.write(
-                "{:}\t{:}\t{:}\t{:}\t{:}\t.\t{:}\t.\tID={:};Parent={:};product={:};{:}\n".format(
-                    v["contig"],
-                    new_source,
-                    v["type"][i],
-                    mrna_start,
-                    mrna_end,
-                    v["strand"],
-                    v["ids"][i],
-                    k,
-                    product_value,
-                    extra_annotations,
+                product_attr = f"product={product_value};" if product_value is not None else ""
+                gffout.write(
+                    "{:}\t{:}\t{:}\t{:}\t{:}\t.\t{:}\t.\tID={:};Parent={:};{:}{:}\n".format(
+                        v["contig"],
+                        new_source,
+                        v["type"][i],
+                        mrna_start,
+                        mrna_end,
+                        v["strand"],
+                        v["ids"][i],
+                        k,
+                        product_attr,
+                        extra_annotations,
+                    )
                 )
-            )
-            if v["type"][i] in ["mRNA", "tRNA", "ncRNA", "tmRNA", "snRNA", "snoRNA"]:
-                if "5UTR" in v and v["5UTR"][i]:
-                    # if 5'UTR then write those first
-                    num_5utrs = len(v["5UTR"][i])
-                    if num_5utrs > 0:
-                        for z in range(0, num_5utrs):
-                            u_num = z + 1
-                            gffout.write(
-                                "{:}\t{:}\tfive_prime_UTR\t{:}\t{:}\t.\t{:}\t.\tID={:}.utr5p{:};Parent={:};\n".format(
-                                    v["contig"],
-                                    new_source,
-                                    sortedFive[z][0],
-                                    sortedFive[z][1],
-                                    v["strand"],
-                                    v["ids"][i],
-                                    u_num,
-                                    v["ids"][i],
+                if v["type"][i] in [
+                    "mRNA",
+                    "tRNA",
+                    "ncRNA",
+                    "rRNA",
+                    "tmRNA",
+                    "snRNA",
+                    "snoRNA",
+                    "telomerase_RNA",
+                    "transcript",
+                ]:
+                    if "5UTR" in v and v["5UTR"][i]:
+                        num_5utrs = len(v["5UTR"][i])
+                        if num_5utrs > 0:
+                            for z in range(0, num_5utrs):
+                                u_num = z + 1
+                                gffout.write(
+                                    "{:}\t{:}\tfive_prime_UTR\t{:}\t{:}\t.\t{:}\t.\tID={:}.utr5p{:};Parent={:};\n".format(
+                                        v["contig"],
+                                        new_source,
+                                        sortedFive[z][0],
+                                        sortedFive[z][1],
+                                        v["strand"],
+                                        v["ids"][i],
+                                        u_num,
+                                        v["ids"][i],
+                                    )
                                 )
+                    num_exons = len(v["mRNA"][i])
+                    for x in range(0, num_exons):
+                        ex_num = x + 1
+                        gffout.write(
+                            "{:}\t{:}\texon\t{:}\t{:}\t.\t{:}\t.\tID={:}.exon{:};Parent={:};\n".format(
+                                v["contig"],
+                                new_source,
+                                sortedExons[x][0],
+                                sortedExons[x][1],
+                                v["strand"],
+                                v["ids"][i],
+                                ex_num,
+                                v["ids"][i],
                             )
-                # write the exons
-                num_exons = len(v["mRNA"][i])
-                for x in range(0, num_exons):
-                    ex_num = x + 1
-                    gffout.write(
-                        "{:}\t{:}\texon\t{:}\t{:}\t.\t{:}\t.\tID={:}.exon{:};Parent={:};\n".format(
-                            v["contig"],
-                            new_source,
-                            sortedExons[x][0],
-                            sortedExons[x][1],
-                            v["strand"],
-                            v["ids"][i],
-                            ex_num,
-                            v["ids"][i],
                         )
-                    )
-                # if 3'UTR then write
-                if "3UTR" in v and v["3UTR"][i]:
-                    num_3utrs = len(v["3UTR"][i])
-                    if num_3utrs > 0:
-                        for z in range(0, num_3utrs):
-                            u_num = z + 1
-                            gffout.write(
-                                "{:}\t{:}\tthree_prime_UTR\t{:}\t{:}\t.\t{:}\t.\tID={:}.utr3p{:};Parent={:};\n".format(
-                                    v["contig"],
-                                    new_source,
-                                    sortedThree[z][0],
-                                    sortedThree[z][1],
-                                    v["strand"],
-                                    v["ids"][i],
-                                    u_num,
-                                    v["ids"][i],
+                    if "3UTR" in v and v["3UTR"][i]:
+                        num_3utrs = len(v["3UTR"][i])
+                        if num_3utrs > 0:
+                            for z in range(0, num_3utrs):
+                                u_num = z + 1
+                                gffout.write(
+                                    "{:}\t{:}\tthree_prime_UTR\t{:}\t{:}\t.\t{:}\t.\tID={:}.utr3p{:};Parent={:};\n".format(
+                                        v["contig"],
+                                        new_source,
+                                        sortedThree[z][0],
+                                        sortedThree[z][1],
+                                        v["strand"],
+                                        v["ids"][i],
+                                        u_num,
+                                        v["ids"][i],
+                                    )
                                 )
+                if v["type"][i] == "mRNA":
+                    if "pseudo" in v:
+                        if v["pseudo"]:
+                            continue
+                    num_cds = len(v["CDS"][i])
+                    cs = v["codon_start"][i] if i < len(v.get("codon_start", [])) else 1
+                    current_phase = int(cs) - 1 if cs else 0
+                    for y in range(0, num_cds):
+                        gffout.write(
+                            "{:}\t{:}\tCDS\t{:}\t{:}\t.\t{:}\t{:}\tID={:}.cds;Parent={:};\n".format(
+                                v["contig"],
+                                new_source,
+                                sortedCDS[y][0],
+                                sortedCDS[y][1],
+                                v["strand"],
+                                current_phase,
+                                v["ids"][i],
+                                v["ids"][i],
                             )
-            if v["type"][i] == "mRNA":
-                # if a pseudogene do not output CDS
-                if "pseudo" in v:
-                    if v["pseudo"]:
-                        continue
-                num_cds = len(v["CDS"][i])
-                # GFF3 phase is 1 less than flat file
-                current_phase = v["codon_start"][i] - 1
-                for y in range(0, num_cds):
-                    gffout.write(
-                        "{:}\t{:}\tCDS\t{:}\t{:}\t.\t{:}\t{:}\tID={:}.cds;Parent={:};\n".format(
-                            v["contig"],
-                            new_source,
-                            sortedCDS[y][0],
-                            sortedCDS[y][1],
-                            v["strand"],
-                            current_phase,
-                            v["ids"][i],
-                            v["ids"][i],
                         )
-                    )
-                    current_phase = (
-                        current_phase - (int(sortedCDS[y][1]) - int(sortedCDS[y][0]) + 1)
-                    ) % 3
-                    if current_phase == 3:
-                        current_phase = 0
-        if newline:
-            gffout.write("\n")
-    if output and not hasattr(
-        output, "write"
-    ):  # Only close if it's a filename, not a file-like object
-        gffout.close()
+                        current_phase = (
+                            current_phase - (int(sortedCDS[y][1]) - int(sortedCDS[y][0]) + 1)
+                        ) % 3
+                        if current_phase == 3:
+                            current_phase = 0
+            if newline:
+                gffout.write("\n")
+    finally:
+        if output and not hasattr(output, "write"):
+            gffout.close()
 
 
 def dict2gtf(infile, output=False, source=False):
