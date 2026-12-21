@@ -96,7 +96,7 @@ def annotation_stats(Genes):
                 stats["rRNA"] += 1
             elif "repeat_region" in v["type"]:
                 stats["repeat_region"] += 1
-            elif v["type"] == "misc_feature":
+            elif "misc_feature" in v["type"]:
                 stats["misc_feature"] += 1
             elif "mRNA" not in v["type"] and "ncRNA" in v["type"]:
                 stats["ncRNA"] += 1
@@ -128,8 +128,6 @@ def annotation_stats(Genes):
                         )
                         raise SystemExit(1)
                     stats["transcript-level"]["total_exons"] += len(v["mRNA"][i])
-                    stats["transcript-level"]["total_exons"] += len(v["5UTR"][i])
-                    stats["transcript-level"]["total_exons"] += len(v["3UTR"][i])
                     stats["transcript-level"]["total_cds_exons"] += len(v["CDS"][i])
                     cdsExons.append(len(v["CDS"][i]))
                     if v["partialStart"][i] and v["partialStop"][i]:
@@ -165,25 +163,28 @@ def annotation_stats(Genes):
                     if any(s.startswith(("SECRETED:", "SignalP:")) for s in v["note"][i]):
                         stats["transcript-level"]["functional"]["secretion"] += 1
 
-        stats["avg_gene_length"] = round(sum(geneLengths) / float(len(geneLengths)), 2)
-        stats["transcript-level"]["avg_protein_length"] = round(
-            sum(protLengths) / float(len(protLengths)), 2
+        stats["avg_gene_length"] = (
+            round(sum(geneLengths) / float(len(geneLengths)), 2) if geneLengths else 0
         )
-        try:
-            stats["transcript-level"]["avg_exon_length"] = round(
-                sum(exonLengths) / float(len(exonLengths)), 2
-            )
-        except ZeroDivisionError:
-            stats["transcript-level"]["avg_exon_length"] = 0
-        stats["transcript-level"]["average_number_transcripts_per_gene"] = round(
-            sum(num_transcripts_per_gene) / float(len(num_transcripts_per_gene)), 2
+        stats["transcript-level"]["avg_protein_length"] = (
+            round(sum(protLengths) / float(len(protLengths)), 2) if protLengths else 0
         )
-        stats["transcript-level"]["avg_transcript_length"] = round(
-            sum(transcriptLengths) / float(len(transcriptLengths)), 2
+        stats["transcript-level"]["avg_exon_length"] = (
+            round(sum(exonLengths) / float(len(exonLengths)), 2) if exonLengths else 0
         )
-        stats["transcript-level"]["average_number_cds_exons"] = round(
-            sum(cdsExons) / float(len(cdsExons)), 2
+        stats["transcript-level"]["average_number_transcripts_per_gene"] = (
+            round(sum(num_transcripts_per_gene) / float(len(num_transcripts_per_gene)), 2)
+            if num_transcripts_per_gene
+            else 0
         )
-        stats["transcript-level"]["max_number_exons"] = max(cdsExons)
-        stats["transcript-level"]["median_number_exons"] = median(cdsExons)
+        stats["transcript-level"]["avg_transcript_length"] = (
+            round(sum(transcriptLengths) / float(len(transcriptLengths)), 2)
+            if transcriptLengths
+            else 0
+        )
+        stats["transcript-level"]["average_number_cds_exons"] = (
+            round(sum(cdsExons) / float(len(cdsExons)), 2) if cdsExons else 0
+        )
+        stats["transcript-level"]["max_number_exons"] = max(cdsExons) if cdsExons else 0
+        stats["transcript-level"]["median_number_exons"] = median(cdsExons) if cdsExons else 0
     return stats

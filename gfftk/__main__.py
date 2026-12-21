@@ -338,7 +338,7 @@ def sort_subparser(subparsers):
     )
 
     required_args = group.add_argument_group("Required arguments")
-    required_args.add_argument("-g", "--gff3", required=True, help="GFF3 file to sort", metavar="")
+    required_args.add_argument("-g", "--gff3", required=True, help="GFF3 file to sort")
 
     optional_args = group.add_argument_group("Optional arguments")
     optional_args.add_argument(
@@ -384,7 +384,6 @@ def sanitize_subparser(subparsers):
         "--gff3",
         required=True,
         help="annotation in GFF3 format (or combined GFF3+FASTA)",
-        metavar="",
     )
 
     optional_args = group.add_argument_group("Optional arguments")
@@ -429,19 +428,14 @@ def rename_subparser(subparsers):
     )
 
     required_args = group.add_argument_group("Required arguments")
-    required_args.add_argument(
-        "-f", "--fasta", required=True, help="genome in FASTA format", metavar=""
-    )
-    required_args.add_argument(
-        "-g", "--gff3", required=True, help="annotation in GFF3 format", metavar=""
-    )
+    required_args.add_argument("-f", "--fasta", required=True, help="genome in FASTA format")
+    required_args.add_argument("-g", "--gff3", required=True, help="annotation in GFF3 format")
     required_args.add_argument(
         "-l",
         "--locus-tag",
         dest="locus_tag",
         required=True,
         help="Locus tag for gene names",
-        metavar="",
     )
 
     optional_args = group.add_argument_group("Optional arguments")
@@ -488,15 +482,12 @@ def stats_subparser(subparsers):
     )
 
     required_args = group.add_argument_group("Required arguments")
-    required_args.add_argument(
-        "-f", "--fasta", required=True, help="genome in FASTA format", metavar=""
-    )
+    required_args.add_argument("-f", "--fasta", required=True, help="genome in FASTA format")
     required_args.add_argument(
         "-i",
         "--input",
         required=True,
         help="annotation in GFF3 or TBL format",
-        metavar="",
     )
 
     optional_args = group.add_argument_group("Optional arguments")
@@ -545,22 +536,18 @@ def compare_subparser(subparsers):
     )
 
     required_args = group.add_argument_group("Required arguments")
-    required_args.add_argument(
-        "-f", "--fasta", required=True, help="genome in FASTA format", metavar=""
-    )
+    required_args.add_argument("-f", "--fasta", required=True, help="genome in FASTA format")
     required_args.add_argument(
         "-q",
         "--query",
         required=True,
         help="query annotation in GFF3 format",
-        metavar="",
     )
     required_args.add_argument(
         "-r",
         "--reference",
         required=True,
-        help="query annotation in GFF3 format",
-        metavar="",
+        help="reference annotation in GFF3 format",
     )
 
     optional_args = group.add_argument_group("Optional arguments")

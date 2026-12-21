@@ -6,33 +6,31 @@ import re
 def readBlocks(source, pattern):
     buffer = []
     for line in source:
-        try:
+        if isinstance(line, bytes):
             line = line.decode("utf-8")
-        except AttributeError:
-            line = line
         if line.startswith(pattern):
             if buffer:
                 yield buffer
             buffer = [line]
         else:
             buffer.append(line)
-    yield buffer
+    if buffer:
+        yield buffer
 
 
 def readBlocks2(source, startpattern, endpattern):
     buffer = []
     for line in source:
-        try:
+        if isinstance(line, bytes):
             line = line.decode("utf-8")
-        except AttributeError:
-            line = line
         if line.startswith(startpattern) or line.endswith(endpattern):
             if buffer:
                 yield buffer
             buffer = [line]
         else:
             buffer.append(line)
-    yield buffer
+    if buffer:
+        yield buffer
 
 
 def check_inputs(inputs):
@@ -83,7 +81,7 @@ def which2(program):
         if is_exe(program):
             return program
     else:
-        for path in os.environ["PATH"].split(os.pathsep):
+        for path in os.environ.get("PATH", "").split(os.pathsep):
             path = path.strip('"')
             exe_file = os.path.join(path, program)
             if is_exe(exe_file):
@@ -125,27 +123,99 @@ def test_table2asn_functional():
         return False
 
 
-def open_pipe(command, mode="r", buff=1024 * 1024):
-    import signal
+class _PipeFile:
+    """File-like wrapper around a subprocess pipe that waits for exit on close."""
+
+    def __init__(self, proc, stream, dest_fh=None):
+        self._proc = proc
+        self._stream = stream
+        self._dest_fh = dest_fh
+        self._closed = False
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    def __iter__(self):
+        return iter(self._stream)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._stream.close()
+        finally:
+            try:
+                self._proc.wait()
+            finally:
+                if self._dest_fh is not None:
+                    self._dest_fh.close()
+
+
+def _normalize_compressed_mode(mode):
+    if "b" in mode or "t" in mode:
+        return mode
+    return mode + "t"
+
+
+def _open_external_compressor(prog, filename, mode="r", buff=1024 * 1024):
     import subprocess
 
     if "r" in mode:
-        return subprocess.Popen(
+        if not os.path.isfile(filename):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), filename)
+        proc = subprocess.Popen(
+            [prog, "-dc", filename],
+            bufsize=buff,
+            stdout=subprocess.PIPE,
+            universal_newlines=True,
+        )
+        return _PipeFile(proc, proc.stdout)
+    elif "w" in mode:
+        dest_fh = open(filename, "wb")
+        try:
+            proc = subprocess.Popen(
+                [prog],
+                bufsize=buff,
+                stdin=subprocess.PIPE,
+                stdout=dest_fh,
+                universal_newlines=True,
+            )
+        except Exception:
+            dest_fh.close()
+            raise
+        return _PipeFile(proc, proc.stdin, dest_fh)
+    return None
+
+
+def open_pipe(command, mode="r", buff=1024 * 1024):
+    import subprocess
+
+    if "r" in mode:
+        proc = subprocess.Popen(
             command,
             shell=True,
             bufsize=buff,
             stdout=subprocess.PIPE,
             universal_newlines=True,
-            preexec_fn=lambda: signal.signal(signal.SIGPIPE, signal.SIG_DFL),
-        ).stdout
+        )
+        return _PipeFile(proc, proc.stdout)
     elif "w" in mode:
-        return subprocess.Popen(
+        proc = subprocess.Popen(
             command,
             shell=True,
             bufsize=buff,
             universal_newlines=True,
             stdin=subprocess.PIPE,
-        ).stdin
+        )
+        return _PipeFile(proc, proc.stdin)
     return None
 
 
@@ -158,24 +228,18 @@ WHICH_PBZIP2 = which2("pbzip2")
 
 
 def open_bz2(filename, mode="r", buff=1024 * 1024, external=PARALLEL):
-    if external is None or external == NORMAL:
+    if external is None or external == NORMAL or "b" in mode or "a" in mode:
         import bz2
 
-        return bz2.BZ2File(filename, mode, buff)
+        return bz2.open(filename, _normalize_compressed_mode(mode))
     elif external == PROCESS:
         if not WHICH_BZIP2:
             return open_bz2(filename, mode, buff, NORMAL)
-        if "r" in mode:
-            return open_pipe("bzip2 -dc " + filename, mode, buff)
-        elif "w" in mode:
-            return open_pipe("bzip2 >" + filename, mode, buff)
+        return _open_external_compressor("bzip2", filename, mode, buff)
     elif external == PARALLEL:
         if not WHICH_PBZIP2:
             return open_bz2(filename, mode, buff, PROCESS)
-        if "r" in mode:
-            return open_pipe("pbzip2 -dc " + filename, mode, buff)
-        elif "w" in mode:
-            return open_pipe("pbzip2 >" + filename, mode, buff)
+        return _open_external_compressor("pbzip2", filename, mode, buff)
     return None
 
 
@@ -184,24 +248,18 @@ WHICH_PIGZ = which2("pigz")
 
 
 def open_gz(filename, mode="r", buff=1024 * 1024, external=PARALLEL):
-    if external is None or external == NORMAL:
+    if external is None or external == NORMAL or "b" in mode or "a" in mode:
         import gzip
 
-        return gzip.GzipFile(filename, mode, buff)
+        return gzip.open(filename, _normalize_compressed_mode(mode))
     elif external == PROCESS:
         if not WHICH_GZIP:
             return open_gz(filename, mode, buff, NORMAL)
-        if "r" in mode:
-            return open_pipe("gzip -dc " + filename, mode, buff)
-        elif "w" in mode:
-            return open_pipe("gzip >" + filename, mode, buff)
+        return _open_external_compressor("gzip", filename, mode, buff)
     elif external == PARALLEL:
         if not WHICH_PIGZ:
             return open_gz(filename, mode, buff, PROCESS)
-        if "r" in mode:
-            return open_pipe("pigz -dc " + filename, mode, buff)
-        elif "w" in mode:
-            return open_pipe("pigz >" + filename, mode, buff)
+        return _open_external_compressor("pigz", filename, mode, buff)
     return None
 
 
@@ -209,12 +267,11 @@ WHICH_XZ = which2("xz")
 
 
 def open_xz(filename, mode="r", buff=1024 * 1024, external=PARALLEL):
-    if WHICH_XZ:
-        if "r" in mode:
-            return open_pipe("xz -dc " + filename, mode, buff)
-        elif "w" in mode:
-            return open_pipe("xz >" + filename, mode, buff)
-    return None
+    if external is None or external == NORMAL or "b" in mode or "a" in mode or not WHICH_XZ:
+        import lzma
+
+        return lzma.open(filename, _normalize_compressed_mode(mode))
+    return _open_external_compressor("xz", filename, mode, buff)
 
 
 def zopen(filename, mode="r", buff=1024 * 1024, external=PARALLEL):
@@ -276,15 +333,17 @@ def filter_annotations(annotations, grep=None, grepv=None):
     if grepv is None:
         grepv = []
 
-    # Parse grep patterns
+    # Parse and pre-compile grep patterns once
     grep_patterns = []
     for pattern in grep:
-        grep_patterns.append(_parse_filter_pattern(pattern))
+        key, pat, flags = _parse_filter_pattern(pattern)
+        grep_patterns.append((key, pat, flags, _compile_filter_pattern(pat, flags)))
 
-    # Parse grepv patterns
+    # Parse and pre-compile grepv patterns once
     grepv_patterns = []
     for pattern in grepv:
-        grepv_patterns.append(_parse_filter_pattern(pattern))
+        key, pat, flags = _parse_filter_pattern(pattern)
+        grepv_patterns.append((key, pat, flags, _compile_filter_pattern(pat, flags)))
 
     filtered_annotations = {}
 
@@ -295,15 +354,15 @@ def filter_annotations(annotations, grep=None, grepv=None):
         # If grep patterns exist, gene must match at least one
         if grep_patterns:
             keep_gene = False
-            for key, pattern, flags in grep_patterns:
-                if _match_gene_pattern(gene_data, key, pattern, flags):
+            for key, pattern, flags, compiled in grep_patterns:
+                if _match_gene_pattern(gene_data, key, pattern, flags, compiled_pattern=compiled):
                     keep_gene = True
                     break
 
         # If gene passes grep filter, check grepv patterns
         if keep_gene and grepv_patterns:
-            for key, pattern, flags in grepv_patterns:
-                if _match_gene_pattern(gene_data, key, pattern, flags):
+            for key, pattern, flags, compiled in grepv_patterns:
+                if _match_gene_pattern(gene_data, key, pattern, flags, compiled_pattern=compiled):
                     keep_gene = False
                     break
 
@@ -311,6 +370,20 @@ def filter_annotations(annotations, grep=None, grepv=None):
             filtered_annotations[gene_id] = gene_data
 
     return filtered_annotations
+
+
+def _compile_filter_pattern(pattern, flags):
+    re_flags = 0
+    if "i" in flags.lower():
+        re_flags |= re.IGNORECASE
+    if "m" in flags.lower():
+        re_flags |= re.MULTILINE
+    if "s" in flags.lower():
+        re_flags |= re.DOTALL
+    try:
+        return re.compile(pattern, re_flags)
+    except re.error as e:
+        raise ValueError(f"Invalid regex pattern '{pattern}': {e}")
 
 
 def _parse_filter_pattern(pattern_str):
@@ -326,20 +399,26 @@ def _parse_filter_pattern(pattern_str):
     tuple
         (key, pattern, flags) where flags is a string of regex flags
     """
-    parts = pattern_str.split(":", 2)
-    if len(parts) < 2:
+    if ":" not in pattern_str:
         raise ValueError(
             f"Invalid filter pattern: {pattern_str}. Expected format: 'key:pattern' or 'key:pattern:flags'"
         )
 
-    key = parts[0]
-    pattern = parts[1]
-    flags = parts[2] if len(parts) > 2 else ""
+    key, rest = pattern_str.split(":", 1)
+    if ":" in rest:
+        cand_pattern, cand_flags = rest.rsplit(":", 1)
+        lower_flags = cand_flags.lower()
+        if (
+            cand_flags
+            and len(cand_flags) <= 3
+            and set(lower_flags).issubset({"i", "m", "s"})
+            and len(set(lower_flags)) == len(lower_flags)
+        ):
+            return key, cand_pattern, cand_flags
+    return key, rest, ""
 
-    return key, pattern, flags
 
-
-def _match_gene_pattern(gene_data, key, pattern, flags):
+def _match_gene_pattern(gene_data, key, pattern, flags, compiled_pattern=None):
     """Check if a gene matches a specific pattern.
 
     Parameters
@@ -352,49 +431,41 @@ def _match_gene_pattern(gene_data, key, pattern, flags):
         Regular expression pattern to match
     flags : str
         Regex flags (i=ignore case, m=multiline, etc.)
+    compiled_pattern : re.Pattern, optional
+        Pre-compiled regex pattern
 
     Returns
     -------
     bool
         True if pattern matches, False otherwise
     """
-    # Convert flags string to re flags
-    re_flags = 0
-    if "i" in flags.lower():
-        re_flags |= re.IGNORECASE
-    if "m" in flags.lower():
-        re_flags |= re.MULTILINE
-    if "s" in flags.lower():
-        re_flags |= re.DOTALL
-
     # Get the value(s) to search
     if key not in gene_data:
         return False
 
     value = gene_data[key]
+    if value is None:
+        return False
 
     # Handle different value types
     search_strings = []
     if isinstance(value, str):
         search_strings = [value]
     elif isinstance(value, list):
-        # Flatten nested lists and convert to strings
+        # Flatten nested lists and convert to strings (preserving False and 0)
         for item in value:
             if isinstance(item, list):
-                search_strings.extend([str(x) for x in item if x])
-            else:
-                if item:  # Skip empty/None values
-                    search_strings.append(str(item))
+                search_strings.extend([str(x) for x in item if x is not None and x != ""])
+            elif item is not None and item != "":
+                search_strings.append(str(item))
     else:
         search_strings = [str(value)]
 
-    # Check if pattern matches any of the search strings
-    try:
-        compiled_pattern = re.compile(pattern, re_flags)
-        for search_str in search_strings:
-            if compiled_pattern.search(search_str):
-                return True
-    except re.error as e:
-        raise ValueError(f"Invalid regex pattern '{pattern}': {e}")
+    if compiled_pattern is None:
+        compiled_pattern = _compile_filter_pattern(pattern, flags)
+
+    for search_str in search_strings:
+        if compiled_pattern.search(search_str):
+            return True
 
     return False
