@@ -2,12 +2,10 @@ import itertools
 import json
 import multiprocessing
 import os
-import random
 import sys
 import uuid
 from collections import Counter, OrderedDict, defaultdict
 
-import numpy as np
 from natsort import natsorted
 
 from . import interlap
@@ -52,6 +50,16 @@ def consensus(args):
     )
 
 
+def _clip_utr_exons(utr_exons, min_bound=None, max_bound=None):
+    clipped = []
+    for s, e in utr_exons:
+        ns = max(s, min_bound) if min_bound is not None else s
+        ne = min(e, max_bound) if max_bound is not None else e
+        if ns <= ne:
+            clipped.append((ns, ne))
+    return clipped
+
+
 def generate_consensus(
     fasta,
     genes,
@@ -68,7 +76,7 @@ def generate_consensus(
     min_intron=11,
     max_intron=-1,
     max_exon=-1,
-    evidence_derived_models=[],
+    evidence_derived_models=None,
     num_processes=None,
     utrs=True,  # New parameter to control UTR extension
     min_utr_length=10,
@@ -134,6 +142,8 @@ def generate_consensus(
         Dictionary of consensus gene models, where keys are gene IDs and values are dictionaries
         containing gene model information (contig, location, strand, source, coords, etc.)
     """
+    if evidence_derived_models is None:
+        evidence_derived_models = []
     log("GFFtk consensus will generate the best gene model at each locus")
     if weights:
         WEIGHTS = {}
@@ -155,7 +165,9 @@ def generate_consensus(
     else:
         WEIGHTS = {}
     log("Parsing GFF3 files and clustering data into strand specific loci")
-    data = parse_data(fasta, genes, proteins, transcripts, log=log)
+    data, parsed_transcripts = parse_data(
+        fasta, genes, proteins, transcripts, log=log, return_transcripts=True
+    )
     if tiebreakers == "calculated":
         # this will use evidence to calculate source tiebreakers
         order, n_evidence = calculate_source_order(data)
@@ -215,8 +227,6 @@ def generate_consensus(
     )
 
     consensus = {}
-    plus_consensus = defaultdict(interlap.InterLap)
-    minus_consensus = defaultdict(interlap.InterLap)
     counter = 1
     if debug is True:
         locus_bed = zopen(out + ".loci.bed", mode="w")
@@ -224,211 +234,171 @@ def generate_consensus(
         locus_bed = open(os.devnull, "w")
     split_stats = {}
 
-    # Prepare locus arguments for parallel processing
-    locus_args = []
-    locus_info = []
+    try:
+        # Prepare locus arguments for parallel processing
+        locus_args = []
+        locus_info = []
 
-    for contig, obj in data.items():
-        for strand in ["+", "-"]:
-            for locus in obj[strand]:
-                name = "locus_{}".format(counter)
-                counter += 1
-
-                # Store locus info for later use
-                locus_info.append((name, contig, strand, locus))
-
-                # Prepare arguments matching best_model_default signature
-                locus_args.append(
-                    (
-                        name,
-                        contig,
-                        strand,
-                        locus,
-                        debug,
-                        WEIGHTS,
-                        order,
-                        min_exon,
-                        min_intron,
-                        max_intron,
-                        max_exon,
-                        evidence_derived_models,
+        for contig, obj in data.items():
+            for strand in ["+", "-"]:
+                for locus in obj[strand]:
+                    name = "locus_{}".format(counter)
+                    counter += 1
+                    locus_info.append((name, contig, strand, locus))
+                    locus_args.append(
+                        (
+                            name,
+                            contig,
+                            strand,
+                            locus,
+                            debug,
+                            WEIGHTS,
+                            order,
+                            min_exon,
+                            min_intron,
+                            max_intron,
+                            max_exon,
+                            evidence_derived_models,
+                        )
                     )
-                )
 
-    # Process loci in parallel if num_processes is specified
-    if num_processes is not None and num_processes > 1:
-        log(f"Processing {len(locus_args)} loci using {num_processes} processes")
-        with multiprocessing.Pool(processes=num_processes) as pool:
-            results = pool.starmap(best_model_default, locus_args)
-    else:
-        # Process loci sequentially
-        results = [best_model_default(*args) for args in locus_args]
-
-    # Process results, build locus map file
-    locusMap = OrderedDict()
-    for i, keepers in enumerate(results):
-        name, contig, strand, locus = locus_info[i]
-        locusMap[name] = {
-            "contig": contig,
-            "strand": strand,
-            "input_models": locus,
-            "consensus_models": [],
-        }
-
-        if not keepers:
-            continue
-
-        if len(keepers) not in split_stats:
-            split_stats[len(keepers)] = 1
+        # Process loci in parallel if num_processes is specified
+        if num_processes is not None and num_processes > 1:
+            log(f"Processing {len(locus_args)} loci using {num_processes} processes")
+            with multiprocessing.Pool(processes=num_processes) as pool:
+                results = pool.starmap(best_model_default, locus_args)
         else:
-            split_stats[len(keepers)] += 1
+            results = [best_model_default(*args) for args in locus_args]
 
-        # write locus bed file
-        locus_bed.write(
-            f"{contig}\t{locus['locus'][0]}\t{locus['locus'][1]}\t{name};n_genes={len(keepers)}\t0\t{strand}\n"
-        )
-        if contig not in consensus:
-            consensus[contig] = {}
-        for keep in keepers:
-            if keep[0] not in consensus[contig]:
-                consensus[contig][keep[0]] = {
-                    "strand": strand,
-                    "locus": name,
-                    "codon_start": keep[1]["codon_start"],
-                    "coords": keep[1]["coords"],
-                    "score": keep[1]["score"],
-                    "source": keep[1]["source"],
-                }
-                # Add full_location if available
-                if "full_location" in keep[1]:
-                    consensus[contig][keep[0]]["full_location"] = keep[1]["full_location"]
-                # Add UTR information if available
-                if "5UTR" in keep[1]:
-                    consensus[contig][keep[0]]["5UTR"] = keep[1]["5UTR"]
-                if "3UTR" in keep[1]:
-                    consensus[contig][keep[0]]["3UTR"] = keep[1]["3UTR"]
-                # Ensure coordinates are integers
-                try:
-                    # Extract min and max coordinates
-                    coords = keep[1]["coords"]
+        # Process results, build locus map file
+        locusMap = OrderedDict()
+        for i, keepers in enumerate(results):
+            name, contig, strand, locus = locus_info[i]
+            locusMap[name] = {
+                "contig": contig,
+                "strand": strand,
+                "input_models": locus,
+                "consensus_models": [],
+            }
 
-                    # Handle different coordinate formats
-                    all_coords = []
-                    for coord_group in coords:
-                        if isinstance(coord_group, list):
-                            for coord in coord_group:
-                                if isinstance(coord, tuple) and len(coord) >= 2:
-                                    all_coords.append((int(coord[0]), int(coord[1])))
-                        elif isinstance(coord_group, tuple) and len(coord_group) >= 2:
-                            all_coords.append((int(coord_group[0]), int(coord_group[1])))
+            if not keepers:
+                continue
 
-                    # Skip if no valid coordinates
-                    if not all_coords:
-                        # log(f"No valid coordinates for gene {name}\n")
-                        continue
+            if len(keepers) not in split_stats:
+                split_stats[len(keepers)] = 1
+            else:
+                split_stats[len(keepers)] += 1
 
-                    # Get min and max coordinates
-                    min_coord = min(coord[0] for coord in all_coords)
-                    max_coord = max(coord[1] for coord in all_coords)
+            locus_bed.write(
+                f"{contig}\t{locus['locus'][0]}\t{locus['locus'][1]}\t{name};n_genes={len(keepers)}\t0\t{strand}\n"
+            )
+            if contig not in consensus:
+                consensus[contig] = {}
+            for keep in keepers:
+                if keep[0] not in consensus[contig]:
+                    consensus[contig][keep[0]] = {
+                        "strand": strand,
+                        "locus": name,
+                        "codon_start": keep[1]["codon_start"],
+                        "coords": keep[1]["coords"],
+                        "score": keep[1]["score"],
+                        "source": keep[1]["source"],
+                    }
+                    if "full_location" in keep[1]:
+                        consensus[contig][keep[0]]["full_location"] = keep[1]["full_location"]
+                    if "5UTR" in keep[1]:
+                        consensus[contig][keep[0]]["5UTR"] = keep[1]["5UTR"]
+                    if "3UTR" in keep[1]:
+                        consensus[contig][keep[0]]["3UTR"] = keep[1]["3UTR"]
+    finally:
+        locus_bed.close()
 
-                    if strand == "+":
-                        plus_consensus[contig].add(
-                            (
-                                min_coord,
-                                max_coord,
-                                name,
-                                keep[1]["score"],
-                            )
-                        )
-                    elif strand == "-":
-                        minus_consensus[contig].add(
-                            (
-                                min_coord,
-                                max_coord,
-                                name,
-                                keep[1]["score"],
-                            )
-                        )
-                except (ValueError, TypeError) as e:
-                    # Log the error and skip this gene
-                    log(f"Error adding gene {name} to consensus: {e}\n")
-    locus_bed.close()
-    # debug models here
-    # log(split_stats)
-    # check for minimum score
-    if not minscore:
+    # check for minimum score (honor minscore=0 explicitly)
+    if minscore is False or minscore is None:
         score_threshold = auto_score_threshold(WEIGHTS, order)
     else:
         score_threshold = int(minscore)
     log("Setting minimum gene model score to {}".format(score_threshold))
+
+    # Build opposite-strand InterLap trees ONLY from models passing score_threshold
+    passing = []
+    plus_batches = defaultdict(list)
+    minus_batches = defaultdict(list)
+    for c, o in consensus.items():
+        for m, v in o.items():
+            if v["score"] <= score_threshold:
+                continue
+            coords = safe_extract_coordinates(v["coords"])
+            if coords is None:
+                continue
+            min_coord, max_coord = coords
+            passing.append((c, m, v, min_coord, max_coord))
+            entry = (min_coord, max_coord, m, v["score"])
+            if v["strand"] == "+":
+                plus_batches[c].append(entry)
+            elif v["strand"] == "-":
+                minus_batches[c].append(entry)
+
+    plus_consensus = defaultdict(interlap.InterLap)
+    minus_consensus = defaultdict(interlap.InterLap)
+    for c, entries in plus_batches.items():
+        plus_consensus[c].update(entries)
+    for c, entries in minus_batches.items():
+        minus_consensus[c].update(entries)
+
     sources = {}
     filtered = {}
     total = 0
-    for c, o in consensus.items():
-        for m, v in o.items():
-            if v["score"] > score_threshold:
-                # now see if model is contained on opposite strand, if so then skip
-                # Extract coordinates safely from CDS for overlap checking
-                coords = safe_extract_coordinates(v["coords"])
-                if coords is None:
-                    # Skip if coordinates can't be extracted
-                    continue
+    for c, m, v, min_coord, max_coord in passing:
+        if v["strand"] == "+":
+            hits = list(minus_consensus[c].find((min_coord, max_coord)))
+        elif v["strand"] == "-":
+            hits = list(plus_consensus[c].find((min_coord, max_coord)))
+        else:
+            hits = []
+        if hits:
+            my_span = max_coord - min_coord
+            killed = False
+            for h in hits:
+                if contained((min_coord, max_coord), (h[0], h[1])):
+                    h_score = h[3]
+                    h_span = h[1] - h[0]
+                    if h_score > v["score"] or (h_score == v["score"] and h_span > my_span):
+                        killed = True
+                        break
+            if killed:
+                continue
+        total += 1
+        c_source = v["source"]
+        sources[c_source] = sources.get(c_source, 0) + 1
+        v["contig"] = c
+        v["name"] = m
+        if "full_location" in v and v["full_location"] is not None:
+            v["location"] = v["full_location"]
+        else:
+            v["location"] = min_coord, max_coord
+        v["cds_location"] = min_coord, max_coord
 
-                min_coord, max_coord = coords
+        # Preserve UTR information from isoform 0 only (do not flatten across isoforms)
+        if "5UTR" in v and v["5UTR"]:
+            utr5 = v["5UTR"][0] if isinstance(v["5UTR"][0], list) else v["5UTR"]
+            if utr5:
+                v["five_prime_utr"] = list(utr5)
+                v["has_utrs"] = True
+        if "3UTR" in v and v["3UTR"]:
+            utr3 = v["3UTR"][0] if isinstance(v["3UTR"][0], list) else v["3UTR"]
+            if utr3:
+                v["three_prime_utr"] = list(utr3)
+                v["has_utrs"] = True
 
-                if v["strand"] == "+":
-                    hits = list(minus_consensus[c].find((min_coord, max_coord)))
-                elif v["strand"] == "-":
-                    hits = list(plus_consensus[c].find((min_coord, max_coord)))
-                if len(hits) > 0:
-                    contain = [contained((min_coord, max_coord), (x[0], x[1])) for x in hits]
-                    if any(contain):
-                        continue
-                total += 1
-                # Preserve the original source name
-                c_source = v["source"]
-                if c_source not in sources:
-                    sources[c_source] = 1
-                else:
-                    sources[c_source] += 1
-                v["contig"] = c
-                v["name"] = m
-                # Use full gene location (including UTRs) if available, otherwise use CDS coordinates
-                if "full_location" in v and v["full_location"] is not None:
-                    v["location"] = v["full_location"]
-                else:
-                    # Fallback to CDS coordinates if no UTR information is available
-                    v["location"] = min_coord, max_coord
-                # Always store CDS coordinates separately for reference
-                v["cds_location"] = min_coord, max_coord
+        filtered[m] = v
+        locusMap[v["locus"]]["consensus_models"].append(v)
 
-                # Transfer UTR information if it exists
-                if "5UTR" in v and v["5UTR"]:
-                    # Convert 5UTR list of lists to flat list of tuples
-                    five_prime_utrs = []
-                    for transcript_utrs in v["5UTR"]:
-                        if transcript_utrs:  # Skip empty lists
-                            five_prime_utrs.extend(transcript_utrs)
-                    if five_prime_utrs:
-                        v["five_prime_utr"] = five_prime_utrs
-
-                if "3UTR" in v and v["3UTR"]:
-                    # Convert 3UTR list of lists to flat list of tuples
-                    three_prime_utrs = []
-                    for transcript_utrs in v["3UTR"]:
-                        if transcript_utrs:  # Skip empty lists
-                            three_prime_utrs.extend(transcript_utrs)
-                    if three_prime_utrs:
-                        v["three_prime_utr"] = three_prime_utrs
-
-                filtered[m] = v
-                # Add the model to the locus map
-                locusMap[v["locus"]]["consensus_models"].append(v)
-
-    # output the locusMap
-    locusMapOut = out + ".loci.json"
-    with open(locusMapOut, "w") as locusMapOut:
-        json.dump(locusMap, locusMapOut, indent=2)
+    # Only write locusMap JSON when debug=True
+    if debug is True:
+        locusMapOut = out + ".loci.json"
+        with open(locusMapOut, "w") as fh:
+            json.dump(locusMap, fh, indent=2)
 
     # now we can filter models in repeat regions
     if repeats:
@@ -448,15 +418,9 @@ def generate_consensus(
     # check if utr mode is enabled
     if utrs and transcripts:
         log("Extending gene models with UTRs based on transcript evidence")
-        # Parse transcript alignments if not already done
-        transcript_alignments = {}
-        for t in natsorted(transcripts):
-            transcript_alignments = gffevidence2dict(os.path.abspath(t), transcript_alignments)
-
-        # Extend UTRs based on transcript evidence
         final = extend_utrs(
             final,
-            transcript_alignments,
+            parsed_transcripts,
             fasta,
             min_utr_length=min_utr_length,
             max_utr_length=max_utr_length,
@@ -493,15 +457,12 @@ def check_intron_compatibility(model_coords, transcript_coords, strand):
     bool
         True if the transcript has compatible intron/exon boundaries, False otherwise
     """
+    tolerance = 5
     # Extract intron coordinates from model
     model_introns = []
     sorted_model = sorted(model_coords, key=lambda x: x[0])
     for i in range(len(sorted_model) - 1):
         model_introns.append((sorted_model[i][1], sorted_model[i + 1][0]))
-
-    # If model has no introns, any transcript is compatible
-    if not model_introns:
-        return True
 
     # Extract intron coordinates from transcript
     transcript_introns = []
@@ -509,19 +470,30 @@ def check_intron_compatibility(model_coords, transcript_coords, strand):
     for i in range(len(sorted_transcript) - 1):
         transcript_introns.append((sorted_transcript[i][1], sorted_transcript[i + 1][0]))
 
+    # Reject transcripts with an intron that strictly splits a model CDS exon
+    for t_intron in transcript_introns:
+        for m_exon in sorted_model:
+            if m_exon[0] < t_intron[0] and t_intron[1] < m_exon[1]:
+                return False
+
+    # If model has no introns, UTR-only transcript introns are compatible
+    if not model_introns:
+        return True
+
     # If transcript has no introns but model does, it's not compatible
     if not transcript_introns:
         return False
 
-    # Check if transcript introns are compatible with model introns
-    # We don't require all introns to match, just that any overlapping introns are compatible
+    # Reject transcripts that retain any model intron (exon strictly spans model intron)
+    for t_exon in sorted_transcript:
+        for m_intron in model_introns:
+            if t_exon[0] < m_intron[0] - tolerance and t_exon[1] > m_intron[1] + tolerance:
+                return False
+
+    # Overlapping introns must agree within tolerance
     for t_intron in transcript_introns:
         for m_intron in model_introns:
-            # Check if introns overlap
             if t_intron[0] <= m_intron[1] and t_intron[1] >= m_intron[0]:
-                # If they overlap, they should be identical or very close
-                # Allow small differences (e.g., 5 bp) to account for alignment uncertainty
-                tolerance = 5
                 if (
                     abs(t_intron[0] - m_intron[0]) > tolerance
                     or abs(t_intron[1] - m_intron[1]) > tolerance
@@ -610,9 +582,12 @@ def select_best_utrs(utr_exons_list, strand, min_length=10, max_length=2000):
 
     # If multiple UTRs have the most common exon count, take the median length one
     if len(common_exon_utrs) > 1:
-        common_lengths = [sum(exon[1] - exon[0] + 1 for exon in utrs) for utrs in common_exon_utrs]
-        median_length_idx = len(common_lengths) // 2
-        common_exon_median_utrs = common_exon_utrs[median_length_idx]
+        common_exon_utrs_sorted = sorted(
+            common_exon_utrs,
+            key=lambda utrs: sum(exon[1] - exon[0] + 1 for exon in utrs),
+        )
+        median_length_idx = len(common_exon_utrs_sorted) // 2
+        common_exon_median_utrs = common_exon_utrs_sorted[median_length_idx]
     else:
         common_exon_median_utrs = common_exon_utrs[0]
 
@@ -687,12 +662,7 @@ def select_best_utrs(utr_exons_list, strand, min_length=10, max_length=2000):
         if min_length <= total_consensus_length <= max_length:
             return non_overlapping, "consensus"
 
-    # Choose the best strategy based on available data
-    # If we have a good consensus, use that
-    if consensus_exons and len(non_overlapping) > 0:
-        return sorted(non_overlapping), "consensus"
-
-    # If most transcripts agree on exon count, use that with median length
+    # Choose the best strategy based on available data (strictly honoring length constraints)
     if max(exon_counts.values()) > len(filtered_utrs) // 2:
         return sorted(common_exon_median_utrs), "common_exon_count"
 
@@ -790,22 +760,31 @@ def extend_utrs(
 
         return upstream_boundary, downstream_boundary
 
-    # Build separate InterLap objects for plus and minus strand transcripts by contig
-    plus_transcript_interlap = defaultdict(interlap.InterLap)
-    minus_transcript_interlap = defaultdict(interlap.InterLap)
-
-    # Organize transcripts into InterLap objects by contig and strand
+    # Build separate InterLap objects for plus and minus strand transcripts by contig (bulk update)
+    plus_batches = defaultdict(list)
+    minus_batches = defaultdict(list)
     for t_id, t in transcripts.items():
+        if not t.get("coords"):
+            continue
         contig = t["contig"]
         strand = t["strand"]
-        t_min = min([x[0] for x in t["coords"]])
-        t_max = max([x[1] for x in t["coords"]])
-
-        # Store all needed information directly in the InterLap object
+        t_min = min(x[0] for x in t["coords"])
+        t_max = max(x[1] for x in t["coords"])
+        entry = (t_min, t_max, t_id, t["coords"])
         if strand == "+":
-            plus_transcript_interlap[contig].add((t_min, t_max, t_id, t["coords"]))
+            plus_batches[contig].append(entry)
+        elif strand == "-":
+            minus_batches[contig].append(entry)
         else:
-            minus_transcript_interlap[contig].add((t_min, t_max, t_id, t["coords"]))
+            plus_batches[contig].append(entry)
+            minus_batches[contig].append(entry)
+
+    plus_transcript_interlap = defaultdict(interlap.InterLap)
+    minus_transcript_interlap = defaultdict(interlap.InterLap)
+    for contig, entries in plus_batches.items():
+        plus_transcript_interlap[contig].update(entries)
+    for contig, entries in minus_batches.items():
+        minus_transcript_interlap[contig].update(entries)
 
     # Process each consensus model
     for model_id, model in list(consensus_models.items()):
@@ -953,15 +932,18 @@ def extend_utrs(
         # Flag to track if UTRs were added
         has_utrs = False
 
-        # Get current gene model boundaries
-        gene_start, gene_end = model["location"]
+        # Compute neighbor boundaries once using original gene coordinates
+        orig_start, orig_end = model["location"]
+        upstream_boundary, downstream_boundary = get_neighbor_boundaries(
+            contig, strand, model_id, orig_start, orig_end
+        )
 
         # Create a copy of the original coords to modify
-        merged_coords = coords.copy()
+        merged_coords = list(coords)
+        sorted_cds = sorted(coords, key=lambda x: x[0])
 
         # Process 5' UTRs if any exist
         if five_prime_utrs:
-            # Select the best UTR using our new function
             best_five_prime_utrs, method_used = select_best_utrs(
                 five_prime_utrs,
                 strand,
@@ -972,103 +954,47 @@ def extend_utrs(
             utr_methods_used[f"5prime_{method_used}"] += 1
 
             if best_five_prime_utrs:
-                has_utrs = True
-
-                # Store the 5' UTR exons as a list of tuples - KEEP ORIGINAL COORDINATES
-                model["five_prime_utr"] = best_five_prime_utrs
-
-                # Get neighbor boundaries to limit UTR extension
-                # Use original gene coordinates for neighbor detection
-                orig_start, orig_end = model["location"]
-                upstream_boundary, downstream_boundary = get_neighbor_boundaries(
-                    contig, strand, model_id, orig_start, orig_end
-                )
-
-                # Update gene boundaries with neighbor checking
-                if strand == "+":
-                    proposed_start = min(exon[0] for exon in best_five_prime_utrs)
-                    # For plus strand, 5' UTR extends upstream (lower coordinates)
-                    if upstream_boundary is not None:
-                        # Don't extend past the upstream neighbor (leave 2 bp gap minimum)
-                        proposed_start = max(proposed_start, upstream_boundary + 2)
-                    gene_start = min(gene_start, proposed_start)
-                else:
-                    proposed_end = max(exon[1] for exon in best_five_prime_utrs)
-                    # For minus strand, 5' UTR extends upstream (higher coordinates)
-                    if upstream_boundary is not None:
-                        # Don't extend past the upstream neighbor (leave 2 bp gap minimum)
-                        proposed_end = min(proposed_end, upstream_boundary - 2)
-                    gene_end = max(gene_end, proposed_end)
-
-                # Merge UTRs with coords for mRNA structure
-                if strand == "+":
-                    # For plus strand, check if first UTR exon connects to first CDS exon
+                if strand == "+" and upstream_boundary is not None:
+                    best_five_prime_utrs = _clip_utr_exons(
+                        best_five_prime_utrs, min_bound=upstream_boundary + 2
+                    )
+                elif strand == "-" and upstream_boundary is not None:
+                    best_five_prime_utrs = _clip_utr_exons(
+                        best_five_prime_utrs, max_bound=upstream_boundary - 2
+                    )
+                total_5 = sum(e[1] - e[0] + 1 for e in best_five_prime_utrs)
+                if best_five_prime_utrs and total_5 >= min_utr_length:
+                    has_utrs = True
+                    model["five_prime_utr"] = best_five_prime_utrs
                     sorted_utrs = sorted(best_five_prime_utrs, key=lambda x: x[0])
-                    sorted_cds = sorted(coords, key=lambda x: x[0])
-
-                    # Check if the last UTR exon connects to the first CDS exon
-                    if sorted_utrs[-1][1] + 1 == sorted_cds[0][0]:
-                        # Find the index of the first CDS exon in merged_coords
-                        # Use a safer approach to find the index
-                        first_cds_exon = sorted_cds[0]
-                        found = False
-                        for i, exon in enumerate(merged_coords):
-                            if exon[0] == first_cds_exon[0] and exon[1] == first_cds_exon[1]:
-                                # For merged coords, extend the first CDS exon to include the UTR
-                                merged_coords[i] = (
-                                    sorted_utrs[-1][0],
-                                    first_cds_exon[1],
-                                )
-                                found = True
-                                break
-
-                        # Add all other UTR exons except the last one
-                        if found:
-                            for utr_exon in sorted_utrs[:-1]:
-                                merged_coords.append(utr_exon)
+                    if strand == "+":
+                        if sorted_utrs[-1][1] + 1 == sorted_cds[0][0]:
+                            target_start = sorted_cds[0][0]
+                            for i, exon in enumerate(merged_coords):
+                                if exon[0] == target_start:
+                                    merged_coords[i] = (sorted_utrs[-1][0], exon[1])
+                                    break
+                            else:
+                                merged_coords.append(sorted_utrs[-1])
+                            merged_coords.extend(sorted_utrs[:-1])
                         else:
-                            # If we couldn't find the exact exon, add all UTR exons
-                            for utr_exon in sorted_utrs:
-                                merged_coords.append(utr_exon)
+                            merged_coords.extend(sorted_utrs)
                     else:
-                        # Add all UTR exons as separate exons
-                        for utr_exon in sorted_utrs:
-                            merged_coords.append(utr_exon)
-                else:
-                    # For minus strand, check if first UTR exon connects to last CDS exon
-                    sorted_utrs = sorted(best_five_prime_utrs, key=lambda x: x[0])
-                    sorted_cds = sorted(coords, key=lambda x: x[0])
-
-                    # Check if the first UTR exon connects to the last CDS exon
-                    if sorted_cds[-1][1] + 1 == sorted_utrs[0][0]:
-                        # Find the index of the last CDS exon in merged_coords
-                        last_cds_exon = sorted_cds[-1]
-                        found = False
-                        for i, exon in enumerate(merged_coords):
-                            if exon[0] == last_cds_exon[0] and exon[1] == last_cds_exon[1]:
-                                # For merged coords, extend the last CDS exon to include the UTR
-                                merged_coords[i] = (last_cds_exon[0], sorted_utrs[0][1])
-                                found = True
-                                break
-
-                        # Add all other UTR exons except the first one
-                        if found:
-                            for utr_exon in sorted_utrs[1:]:
-                                merged_coords.append(utr_exon)
+                        if sorted_cds[-1][1] + 1 == sorted_utrs[0][0]:
+                            target_end = sorted_cds[-1][1]
+                            for i, exon in enumerate(merged_coords):
+                                if exon[1] == target_end:
+                                    merged_coords[i] = (exon[0], sorted_utrs[0][1])
+                                    break
+                            else:
+                                merged_coords.append(sorted_utrs[0])
+                            merged_coords.extend(sorted_utrs[1:])
                         else:
-                            # If we couldn't find the exact exon, add all UTR exons
-                            for utr_exon in sorted_utrs:
-                                merged_coords.append(utr_exon)
-                    else:
-                        # Add all UTR exons as separate exons
-                        for utr_exon in sorted_utrs:
-                            merged_coords.append(utr_exon)
-
-                models_with_5utr += 1
+                            merged_coords.extend(sorted_utrs)
+                    models_with_5utr += 1
 
         # Process 3' UTRs if any exist
         if three_prime_utrs:
-            # Select the best UTR using our new function
             best_three_prime_utrs, method_used = select_best_utrs(
                 three_prime_utrs,
                 strand,
@@ -1079,139 +1005,69 @@ def extend_utrs(
             utr_methods_used[f"3prime_{method_used}"] += 1
 
             if best_three_prime_utrs:
-                has_utrs = True
-
-                # Store the 3' UTR exons as a list of tuples - KEEP ORIGINAL COORDINATES
-                model["three_prime_utr"] = best_three_prime_utrs
-
-                # Get neighbor boundaries to limit UTR extension
-                # Use original gene coordinates for neighbor detection
-                orig_start, orig_end = model["location"]
-                upstream_boundary, downstream_boundary = get_neighbor_boundaries(
-                    contig, strand, model_id, orig_start, orig_end
-                )
-
-                # Update gene boundaries with neighbor checking
-                if strand == "+":
-                    proposed_end = max(exon[1] for exon in best_three_prime_utrs)
-                    # For plus strand, 3' UTR extends downstream (higher coordinates)
-                    if downstream_boundary is not None:
-                        # Don't extend past the downstream neighbor (leave 2 bp gap minimum)
-                        proposed_end = min(proposed_end, downstream_boundary - 2)
-                    gene_end = max(gene_end, proposed_end)
-                else:
-                    proposed_start = min(exon[0] for exon in best_three_prime_utrs)
-                    # For minus strand, 3' UTR extends downstream (lower coordinates)
-                    if downstream_boundary is not None:
-                        # Don't extend past the downstream neighbor (leave 2 bp gap minimum)
-                        proposed_start = max(proposed_start, downstream_boundary + 2)
-                    gene_start = min(gene_start, proposed_start)
-
-                # Merge UTRs with coords for mRNA structure
-                if strand == "+":
-                    # For plus strand, check if first UTR exon connects to last CDS exon
+                if strand == "+" and downstream_boundary is not None:
+                    best_three_prime_utrs = _clip_utr_exons(
+                        best_three_prime_utrs, max_bound=downstream_boundary - 2
+                    )
+                elif strand == "-" and downstream_boundary is not None:
+                    best_three_prime_utrs = _clip_utr_exons(
+                        best_three_prime_utrs, min_bound=downstream_boundary + 2
+                    )
+                total_3 = sum(e[1] - e[0] + 1 for e in best_three_prime_utrs)
+                if best_three_prime_utrs and total_3 >= min_utr_length:
+                    has_utrs = True
+                    model["three_prime_utr"] = best_three_prime_utrs
                     sorted_utrs = sorted(best_three_prime_utrs, key=lambda x: x[0])
-                    sorted_cds = sorted(coords, key=lambda x: x[0])
-
-                    # Check if the first UTR exon connects to the last CDS exon
-                    if sorted_cds[-1][1] + 1 == sorted_utrs[0][0]:
-                        # Find the index of the last CDS exon in merged_coords
-                        last_cds_exon = sorted_cds[-1]
-                        found = False
-                        for i, exon in enumerate(merged_coords):
-                            if exon[0] == last_cds_exon[0] and exon[1] == last_cds_exon[1]:
-                                # For merged coords, extend the last CDS exon to include the UTR
-                                merged_coords[i] = (last_cds_exon[0], sorted_utrs[0][1])
-                                found = True
-                                break
-
-                        # Add all other UTR exons except the first one
-                        if found:
-                            for utr_exon in sorted_utrs[1:]:
-                                merged_coords.append(utr_exon)
+                    if strand == "+":
+                        if sorted_cds[-1][1] + 1 == sorted_utrs[0][0]:
+                            target_end = sorted_cds[-1][1]
+                            for i, exon in enumerate(merged_coords):
+                                if exon[1] == target_end:
+                                    merged_coords[i] = (exon[0], sorted_utrs[0][1])
+                                    break
+                            else:
+                                merged_coords.append(sorted_utrs[0])
+                            merged_coords.extend(sorted_utrs[1:])
                         else:
-                            # If we couldn't find the exact exon, add all UTR exons
-                            for utr_exon in sorted_utrs:
-                                merged_coords.append(utr_exon)
+                            merged_coords.extend(sorted_utrs)
                     else:
-                        # Add all UTR exons as separate exons
-                        for utr_exon in sorted_utrs:
-                            merged_coords.append(utr_exon)
-                else:
-                    # For minus strand, check if last UTR exon connects to first CDS exon
-                    sorted_utrs = sorted(best_three_prime_utrs, key=lambda x: x[0])
-                    sorted_cds = sorted(coords, key=lambda x: x[0])
-
-                    # Check if the last UTR exon connects to the first CDS exon
-                    if sorted_utrs[-1][1] + 1 == sorted_cds[0][0]:
-                        # Find the index of the first CDS exon in merged_coords
-                        first_cds_exon = sorted_cds[0]
-                        found = False
-                        for i, exon in enumerate(merged_coords):
-                            if exon[0] == first_cds_exon[0] and exon[1] == first_cds_exon[1]:
-                                # For merged coords, extend the first CDS exon to include the UTR
-                                merged_coords[i] = (
-                                    sorted_utrs[-1][0],
-                                    first_cds_exon[1],
-                                )
-                                found = True
-                                break
-
-                        # Add all other UTR exons except the last one
-                        if found:
-                            for utr_exon in sorted_utrs[:-1]:
-                                merged_coords.append(utr_exon)
+                        if sorted_utrs[-1][1] + 1 == sorted_cds[0][0]:
+                            target_start = sorted_cds[0][0]
+                            for i, exon in enumerate(merged_coords):
+                                if exon[0] == target_start:
+                                    merged_coords[i] = (sorted_utrs[-1][0], exon[1])
+                                    break
+                            else:
+                                merged_coords.append(sorted_utrs[-1])
+                            merged_coords.extend(sorted_utrs[:-1])
                         else:
-                            # If we couldn't find the exact exon, add all UTR exons
-                            for utr_exon in sorted_utrs:
-                                merged_coords.append(utr_exon)
-                    else:
-                        # Add all UTR exons as separate exons
-                        for utr_exon in sorted_utrs:
-                            merged_coords.append(utr_exon)
-
-                models_with_3utr += 1
+                            merged_coords.extend(sorted_utrs)
+                    models_with_3utr += 1
 
         # Update gene location to include all UTRs
         if has_utrs:
-            # Calculate final gene coordinates based on all actual features (UTRs + CDS)
-            all_coords = []
-
-            # Add CDS coordinates
-            all_coords.extend(coords)
-
-            # Add UTR coordinates if they exist
+            all_coords = list(coords)
             if "five_prime_utr" in model:
                 all_coords.extend(model["five_prime_utr"])
             if "three_prime_utr" in model:
                 all_coords.extend(model["three_prime_utr"])
 
-            # Calculate final gene boundaries from all actual coordinates
             final_start = min(coord[0] for coord in all_coords)
             final_end = max(coord[1] for coord in all_coords)
 
             model["location"] = (final_start, final_end)
             model["has_utrs"] = True
-            # Update the coords with the merged version
             model["coords"] = sorted(merged_coords, key=lambda x: x[0])
 
-        # Update model in the dictionary
         consensus_models[model_id] = model
 
-        # Update the gene boundary index with the new coordinates after UTR extension
         if has_utrs and "location" in model:
-            contig = model["contig"]
-            strand = model["strand"]
             new_start, new_end = model["location"]
-
-            # Find and update this gene's entry in the boundary index
             if contig in gene_boundaries and strand in gene_boundaries[contig]:
                 for i, (start, end, gid) in enumerate(gene_boundaries[contig][strand]):
                     if gid == model_id:
                         gene_boundaries[contig][strand][i] = (new_start, new_end, gid)
                         break
-                # Re-sort after updating
-                gene_boundaries[contig][strand].sort(key=lambda x: x[0])
 
     log(
         f"Found {total_transcripts} overlapping transcripts, {compatible_transcripts} with compatible intron/exon boundaries"
@@ -1268,35 +1124,29 @@ def filter_models_repeats(fasta, repeats, gene_models, filter_threshold=90, log=
     repeat_length = 0
     repeat_inter = defaultdict(interlap.InterLap)
     if os.path.isfile(repeats):
-        if repeats.endswith(".bed"):
+        if repeats.endswith((".bed", ".bed.gz")):
             repeat_inter, repeat_length = bed2interlap(repeats, inter=repeat_inter)
         else:
             repeat_inter, repeat_length = gff2interlap(repeats, fasta, inter=repeat_inter)
-    pct_repeats = repeat_length / float(seq_length)
+    pct_repeats = repeat_length / float(seq_length) if seq_length > 0 else 0.0
     if log:
         log(
             "Loaded repeats representing {:.2%} of the genome and filtering out loci that are > {}% overlap with repeats".format(
                 pct_repeats, filter_threshold
             )
         )
-    # now we can filter results by going to through gene models and
-    # looking at which models overlap with repeats
     filtered = {}
     for k, v in gene_models.items():
-        hits = list(repeat_inter[v["contig"]].find(v["location"]))
-        if len(hits) > 0:
-            gene_length = v["location"][1] - v["location"][0]
-            repeat_overlap = 0
-            for x in hits:
-                if v["location"][0] > x[0]:
-                    s = v["location"][0]
-                else:
-                    s = x[0]
-                if v["location"][1] < x[1]:
-                    e = v["location"][1]
-                else:
-                    e = x[1]
-                repeat_overlap += e - s
+        g_start, g_end = v["location"]
+        gene_length = g_end - g_start + 1
+        if gene_length <= 0:
+            filtered[k] = v
+            continue
+        hits = list(repeat_inter[v["contig"]].find((g_start, g_end)))
+        if hits:
+            clipped = [(max(g_start, x[0]), min(g_end, x[1])) for x in hits]
+            merged = interlap.reduce([(s, e) for s, e in clipped if s <= e])
+            repeat_overlap = sum(e - s + 1 for s, e in merged)
             gene_repeat_overlap = repeat_overlap / gene_length
             if gene_repeat_overlap <= (filter_threshold / 100):
                 filtered[k] = v
@@ -1332,79 +1182,75 @@ def fasta_length(fasta):
 
 
 def gff2interlap(infile, fasta, inter=False):
-    """
-    Parse a GFF3 file and construct a scaffold/gene interlap dictionary.
-
-    This function reads a GFF3 file and creates an interlap object containing the genomic
-    features defined in the file. The interlap object allows for efficient overlap queries.
-
-    Parameters:
-    -----------
-    infile : str
-        Path to the GFF3 file
-    fasta : str
-        Path to the genome FASTA file
-    inter : dict or bool, optional
-        Existing interlap object to update, or False to create a new one (default: False)
-
-    Returns:
-    --------
-    tuple
-        A tuple containing:
-        - inter: Dictionary mapping contig names to interlap objects containing features
-        - length: Total length of all features in the GFF3 file
-    """
-    length = 0
+    """Parse a GFF3 file directly (including repeat_region features) into an InterLap dict."""
     if not inter:
         inter = defaultdict(interlap.InterLap)
-    Genes = gff2dict(infile, fasta)
-    for k, v in natsorted(list(Genes.items())):
-        inter[v["contig"]].add((v["location"][0], v["location"][1]))
-        length += v["location"][0] - v["location"][1]
+    batches = defaultdict(list)
+    with zopen(infile) as fh:
+        for line in fh:
+            if isinstance(line, bytes):
+                line = line.decode("utf-8")
+            if line.startswith("##FASTA"):
+                break
+            if not line.strip() or line.startswith("#"):
+                continue
+            cols = line.rstrip("\r\n").split("\t")
+            if len(cols) != 9:
+                continue
+            contig = cols[0]
+            try:
+                start = int(cols[3])
+                end = int(cols[4])
+            except ValueError:
+                continue
+            if start > end:
+                start, end = end, start
+            batches[contig].append((start, end))
+    length = 0
+    for contig, coords in batches.items():
+        merged = interlap.reduce(coords)
+        inter[contig].update(merged)
+        length += sum(e - s + 1 for s, e in merged)
     return inter, length
 
 
 def bed2interlap(bedfile, inter=False):
-    """
-    Parse a BED file and construct a scaffold/feature interlap dictionary.
-
-    This function reads a BED file and creates an interlap object containing the genomic
-    features defined in the file. The interlap object allows for efficient overlap queries.
-
-    Parameters:
-    -----------
-    bedfile : str
-        Path to the BED file
-    inter : dict or bool, optional
-        Existing interlap object to update, or False to create a new one (default: False)
-
-    Returns:
-    --------
-    tuple
-        A tuple containing:
-        - inter: Dictionary mapping contig names to interlap objects containing features
-        - length: Total length of all features in the BED file
-    """
-    # load interlap object from a bed file
-    length = 0
+    """Parse a BED file (skipping headers/comments/blanks) into an InterLap dict."""
     if not inter:
         inter = defaultdict(interlap.InterLap)
+    batches = defaultdict(list)
     with zopen(bedfile) as infile:
         for line in infile:
+            if isinstance(line, bytes):
+                line = line.decode("utf-8")
             line = line.strip()
-            contig, start, end = line.split("\t")[:3]
-            inter[contig].add((int(start), int(end)))
-            length += int(end) - int(start)
+            if not line or line.startswith(("#", "track", "browser")):
+                continue
+            cols = line.split("\t")
+            if len(cols) < 3:
+                continue
+            contig = cols[0]
+            try:
+                start = int(cols[1])
+                end = int(cols[2])
+            except ValueError:
+                continue
+            if end > start:
+                batches[contig].append((start, end))
+    length = 0
+    for contig, coords in batches.items():
+        merged = interlap.reduce(coords)
+        inter[contig].update(merged)
+        length += sum(max(0, e - s) for s, e in merged)
     return inter, length
 
 
 def auto_score_threshold(weights, order, user_weight=6):
-    # figure out minimum score
-    # min_weights = min(weights.values())
-    # min_order = min(order.values())
     allweights = {}
     for w in order.keys():
         allweights[w] = weights.get(w, 1) * user_weight
+    if not allweights:
+        return 1 + user_weight
     min_weights = min(allweights.values())
     threshold = 1 + min_weights
     return threshold
@@ -1737,68 +1583,45 @@ def get_loci(annot_dict):
 
 
 def gffevidence2dict(file, Evi):
-    """
-    Parse evidence alignments from a GFF3 file into a dictionary.
-
-    This function reads a GFF3 file containing evidence alignments (proteins or transcripts)
-    and converts it into a dictionary mapping alignment IDs to their information. It handles
-    multi-exon alignments by combining exons with the same ID into a single entry.
-
-    Parameters:
-    -----------
-    file : str
-        Path to the GFF3 file containing evidence alignments
-    Evi : dict
-        Existing dictionary to update with new evidence alignments
-
-    Returns:
-    --------
-    dict
-        Dictionary mapping alignment IDs to their information (target, type, source,
-        strand, phase, contig, coords, location, score)
-    """
-    seen = set()
-    with zopen(file, mode="r") as input:
-        for line in input:
-            if line.startswith("\n") or line.startswith("#"):
+    """Parse evidence alignments from a GFF3 file into a dictionary."""
+    file_slug = str(uuid.uuid4())[:8]
+    file_id_map = {}  # maps raw ID in this file -> key in Evi (disambiguates cross-file collisions)
+    with zopen(file, mode="r") as infile:
+        for line in infile:
+            if isinstance(line, bytes):
+                line = line.decode("utf-8")
+            if line.startswith("##FASTA"):
+                break
+            if line.startswith("\n") or line.startswith("\r\n") or line.startswith("#"):
                 continue
-            line = line.rstrip()
-            if line in seen:
+            line = line.rstrip("\r\n")
+            if not line:
                 continue
+            cols = line.split("\t")
+            if len(cols) != 9:
+                continue
+            contig, source, feature, start, end, score, strand, phase, attributes = cols
             try:
-                (
-                    contig,
-                    source,
-                    feature,
-                    start,
-                    end,
-                    score,
-                    strand,
-                    phase,
-                    attributes,
-                ) = line.split("\t")
-            except:  # noqa: E722
+                start = int(start)
+                end = int(end)
+            except ValueError:
                 continue
-            seen.add(line)
-            start = int(start)
-            end = int(end)
-            info = attributes.split(";")
             fields = {}
-            for field in info:
-                try:
-                    k, v = field.split("=")
-                    fields[k] = v
-                except (IndexError, ValueError):
-                    pass
+            for field in attributes.split(";"):
+                if "=" in field:
+                    k, v = field.split("=", 1)
+                    fields[k.strip()] = v.strip()
             if "ID" not in fields:
                 continue
-            ID = fields["ID"]
-            if "target" in fields:
-                Target = fields["target"]
+            raw_id = fields["ID"]
+            if raw_id in file_id_map:
+                evi_id = file_id_map[raw_id]
             else:
-                Target = None
-            if ID not in Evi:
-                Evi[ID] = {
+                evi_id = f"{raw_id}.{file_slug}" if raw_id in Evi else raw_id
+                file_id_map[raw_id] = evi_id
+            Target = fields.get("Target", fields.get("target"))
+            if evi_id not in Evi:
+                Evi[evi_id] = {
                     "target": Target,
                     "type": feature,
                     "source": source,
@@ -1810,69 +1633,44 @@ def gffevidence2dict(file, Evi):
                     "score": [score],
                 }
             else:
-                Evi[ID]["coords"].append((start, end))
-                Evi[ID]["score"].append(score)
-                Evi[ID]["phase"].append(phase)
-                if start < Evi[ID]["location"][0]:
-                    Evi[ID]["location"] = (start, Evi[ID]["location"][1])
-                if end > Evi[ID]["location"][1]:
-                    Evi[ID]["location"] = (Evi[ID]["location"][0], end)
+                if (start, end) not in Evi[evi_id]["coords"]:
+                    Evi[evi_id]["coords"].append((start, end))
+                    Evi[evi_id]["score"].append(score)
+                    Evi[evi_id]["phase"].append(phase)
+                    loc = Evi[evi_id]["location"]
+                    Evi[evi_id]["location"] = (min(loc[0], start), max(loc[1], end))
     return Evi
 
 
 def add_evidence(loci, evidence, source="proteins"):
-    """
-    Add evidence alignments to loci based on genomic coordinates.
-
-    This function associates evidence alignments (proteins or transcripts) with gene loci
-    based on their genomic coordinates. It builds interlap objects for efficient overlap
-    queries and adds the evidence to each locus that it overlaps with.
-
-    Parameters:
-    -----------
-    loci : dict
-        Hierarchical dictionary of loci organized by contig and strand
-        {contig: {"+": [locus1, locus2, ...], "-": [locus1, locus2, ...]}}
-    evidence : dict
-        Dictionary of evidence alignments
-    source : str, optional
-        Type of evidence being added, either "proteins" or "transcripts" (default: "proteins")
-
-    Returns:
-    --------
-    None
-        The function modifies the loci dictionary in place
-    """
-    # here we will build interlap obj of evidence
-    # then loop through loci and pull in evidence that aligns to each locus
+    """Add evidence alignments to loci based on genomic coordinates."""
+    plus_batches = defaultdict(list)
+    minus_batches = defaultdict(list)
+    for k, v in evidence.items():
+        entry = (v["location"][0], v["location"][1], k, v["source"], v["coords"])
+        strand = v["strand"]
+        if strand == "+":
+            plus_batches[v["contig"]].append(entry)
+        elif strand == "-":
+            minus_batches[v["contig"]].append(entry)
+        else:
+            plus_batches[v["contig"]].append(entry)
+            minus_batches[v["contig"]].append(entry)
     plus_inter = defaultdict(interlap.InterLap)
     minus_inter = defaultdict(interlap.InterLap)
-    for k, v in evidence.items():
-        if v["strand"] == "+":
-            plus_inter[v["contig"]].add(
-                [v["location"][0], v["location"][1], k, v["source"], v["coords"]]
-            )
-        else:
-            minus_inter[v["contig"]].add(
-                [v["location"][0], v["location"][1], k, v["source"], v["coords"]]
-            )
+    for contig, entries in plus_batches.items():
+        plus_inter[contig].update(entries)
+    for contig, entries in minus_batches.items():
+        minus_inter[contig].update(entries)
     for k, v in loci.items():
         for i, x in enumerate(v["+"]):
             hits = list(plus_inter[k].find(x["locus"]))
-            if len(hits) > 0:
-                # print(k, '+', x['locus'], i, hits)
-                cleaned = []
-                for h in hits:
-                    cleaned.append(h[2:])
-                loci[k]["+"][i][source] = cleaned
+            if hits:
+                loci[k]["+"][i][source] = [h[2:] for h in hits]
         for z, y in enumerate(v["-"]):
             hits2 = list(minus_inter[k].find(y["locus"]))
-            if len(hits2) > 0:
-                # print(k, '-', x['locus'], z, hits)
-                cleaned = []
-                for h in hits2:
-                    cleaned.append(h[2:])
-                loci[k]["-"][z][source] = cleaned
+            if hits2:
+                loci[k]["-"][z][source] = [h[2:] for h in hits2]
 
 
 def ensure_unique_names(genes):
@@ -1901,7 +1699,7 @@ def ensure_unique_names(genes):
     return cleaned
 
 
-def parse_data(genome, gene, protein, transcript, log=sys.stderr.write):
+def parse_data(genome, gene, protein, transcript, log=sys.stderr.write, return_transcripts=False):
     """
     Parse input data files and build a locus data structure.
 
@@ -1975,6 +1773,8 @@ def parse_data(genome, gene, protein, transcript, log=sys.stderr.write):
         add_evidence(loci, Proteins, source="proteins")
     if len(Transcripts) > 0:
         add_evidence(loci, Transcripts, source="transcripts")
+    if return_transcripts:
+        return loci, Transcripts
     return loci
 
 
@@ -2025,7 +1825,11 @@ def filter4evidence(data, n_genes=3, n_evidence=2):
     return filt, n_filt
 
 
-def score_by_evidence(locus, weights={}, derived=[]):
+def score_by_evidence(locus, weights=None, derived=None):
+    if weights is None:
+        weights = {}
+    if derived is None:
+        derived = []
     """
     Calculate evidence-based scores for gene models in a locus.
 
@@ -2106,10 +1910,10 @@ def order_sources(locus):
         - score: Combined evidence score for the gene model
     """
     results = {}
-    # print(locus['genes'])
-    # first lets check if all predictions are the same
+    if not locus.get("genes"):
+        return results
     allcoords = [x[2][0] for x in locus["genes"]]
-    if len([list(i) for i in set(tuple(i) for i in allcoords)]) > 0:
+    if len(set(tuple(i) for i in allcoords)) > 1:
         for gene in locus["genes"]:
             score = {"proteins": [], "transcripts": []}
             # Handle different gene tuple formats
@@ -2192,14 +1996,15 @@ def reasonable_model(coords, min_protein=30, min_exon=3, min_intron=10, max_intr
     bool or str
         True if the gene model is reasonable, or a string describing the reason it's not reasonable
     """
-    # look at coordinates and check some stats
+    if not coords:
+        return "empty model"
     exon_lengths = []
     intron_lengths = []
     sortedCoords = sorted(coords, key=lambda tup: tup[0])
     for i, x in enumerate(sortedCoords):
-        exon_lengths.append(x[1] - x[0])
+        exon_lengths.append(x[1] - x[0] + 1)
         if i > 0:
-            intron_lengths.append(x[0] - sortedCoords[i - 1][1])
+            intron_lengths.append(x[0] - sortedCoords[i - 1][1] - 1)
     if min(exon_lengths) < min_exon:
         return "exon < {}".format(min_exon)
     if max_exon > 0 and max(exon_lengths) > max_exon:
@@ -2214,46 +2019,20 @@ def reasonable_model(coords, min_protein=30, min_exon=3, min_intron=10, max_intr
     return True
 
 
-def refine_cluster(locus, derived=[]):
-    """
-    Identify potential sub-loci within a locus based on non-overlapping gene models.
-
-    This function analyzes a locus to determine if it contains multiple non-overlapping
-    gene models from the same source, which might indicate that the locus should be split
-    into multiple sub-loci. It focuses on ab initio gene predictors, which typically don't
-    predict overlapping models, so multiple models from the same source in a locus suggest
-    the presence of multiple genes.
-
-    Parameters:
-    -----------
-    locus : dict
-        Dictionary containing gene models and evidence for a single locus
-        Required keys: 'genes'
-    derived : list, optional
-        List of sources that are derived from evidence and should be ignored (default: [])
-
-    Returns:
-    --------
-    dict or bool
-        Dictionary mapping sub-locus indices to lists of gene models if sub-loci are found,
-        or False if no sub-loci are identified
-    """
-    # get sources here, but ignore models derived from evidence, ie we
-    # just want to find ab initio models here
-    # Handle both old format (4 elements) and new format (5 elements)
+def refine_cluster(locus, derived=None):
+    if derived is None:
+        derived = []
     sources = []
     for x in locus["genes"]:
         if len(x) >= 4 and x[1] not in derived:
-            sources.append(x[1])  # source is at index 1
+            sources.append(x[1])
     if len(sources) > 0:
         src, n = Counter(sources).most_common(1)[0]
         if n > 1:
-            # [['contig_76-snap.4', 'snap', [[(11710, 11713), (12068, 12155), (12543, 12881), (15021, 15918)]], 1]]
             seeds = []
             queries = []
             locs = []
             for x in locus["genes"]:
-                # Handle both old format (4 elements) and new format (5 elements)
                 if len(x) >= 4 and x[1] == src:
                     coords = (min(x[2][0])[0], max(x[2][0])[1])
                     if len(locs) > 0:
@@ -2263,37 +2042,22 @@ def refine_cluster(locus, derived=[]):
                                 unique = False
                         if unique:
                             locs.append(coords)
-                            if isinstance(x, list):
-                                seeds.append(x)
-                            else:
-                                seeds.append([x])
+                            seeds.append(x)
                         else:
                             queries.append(x)
                     else:
                         locs.append(coords)
-                        if isinstance(x, list):
-                            seeds.append(x)
-                        else:
-                            seeds.append([x])
+                        seeds.append(x)
                 else:
                     queries.append(x)
             if len(seeds) > 1:
-                # get final data strucutre
-                final = {}
-                for x, y in enumerate(seeds):
-                    final[x] = [y]
-                # if the seeds overlap, then forget it, its a single locus
-                # now we can assign the queries to seeds
+                final = {idx: [y] for idx, y in enumerate(seeds)}
                 for y in queries:
-                    # Handle both old format (4 elements) and new format (5 elements)
                     if len(y) >= 4:
                         for idx, w in enumerate(locs):
                             o = get_overlap([min(y[2][0])[0], max(y[2][0])[1]], w)
                             if o > 0:
-                                if isinstance(y, list):
-                                    final[idx].append(y)
-                                else:
-                                    final[idx].append([y])
+                                final[idx].append(y)
                 return final
             else:
                 return False
@@ -2309,14 +2073,20 @@ def best_model_default(
     strand,
     locus,
     debug=False,
-    weights={},
-    order={},
+    weights=None,
+    order=None,
     min_exon=3,
     min_intron=10,
     max_intron=-1,
     max_exon=-1,
-    evidence_derived_models=[],
+    evidence_derived_models=None,
 ):
+    if weights is None:
+        weights = {}
+    if order is None:
+        order = {}
+    if evidence_derived_models is None:
+        evidence_derived_models = []
     """
     Select the best gene model(s) for a locus using evidence-based scoring.
 
@@ -2409,39 +2179,33 @@ def best_model_default(
         # now we need to go through the results and choose wisely, single or multiple models
         if len(r) > 0:
             try:
-                besties = set(
-                    [
-                        (
-                            x[0][0],
-                            (
-                                min(x[0][1]["coords"])[0],
-                                max(x[0][1]["coords"])[1],
-                            ),
-                            max(x[0][1]["coords"])[1] - min(x[0][1]["coords"])[0],
-                            i,
-                        )
-                        for i, x in enumerate(r)
-                    ]
-                )
+                besties_by_id = {}
+                for i, x in enumerate(r):
+                    model_id = x[0][0]
+                    model_info = x[0][1]
+                    coords_span = (
+                        min(model_info["coords"])[0],
+                        max(model_info["coords"])[1],
+                    )
+                    model_score = model_info["score"]
+                    if model_id not in besties_by_id or model_score > besties_by_id[model_id][2]:
+                        besties_by_id[model_id] = (model_id, coords_span, model_score, i)
+                besties = set(besties_by_id.values())
             except IndexError as e:
                 if debug is True:
                     sys.stderr.write(f"Error processing sub-loci: {e}\n")
                     sys.stderr.write(f"{r}\n")
-                # Return an empty list instead of exiting the program
                 return []
 
-            # simple first, if best hits all same model
-            if len(besties) == 1:  # then just single model to return
-                bm = [r[0][0]]
-            elif len(besties) > 1:  # more work here
+            if len(besties) == 1:
+                only = next(iter(besties))
+                bm = [r[only[3]][0]]
+            elif len(besties) > 1:
                 bms = solve_sub_loci(besties)
-                bm = []
-                for b in bms:
-                    bm.append(r[b[3]][0])
+                bm = [r[b[3]][0] for b in bms]
         else:
             bm = []
-    else:  # these are singles, shortcut the sub cluster routine
-        # now go through genes and combine scores
+    else:
         results = score_aggregator(
             locus_name,
             locus,
@@ -2457,14 +2221,17 @@ def best_model_default(
         best_result = sorted(results.items(), key=lambda e: e[1]["score"], reverse=True)
         non_redundant = best_result
         best_result_filtered = [x for x in best_result if x[1]["check"] is True]
-        # check if we need to break any ties
         if len(best_result_filtered) > 0:
             best_score = best_result_filtered[0][1]["score"]
             anyties = [x for x in best_result_filtered if x[1]["score"] >= best_score]
             if len(anyties) > 1:
-                bm = [random.choice(anyties)]
-            else:
-                bm = [anyties[0]]
+                anyties.sort(
+                    key=lambda x: (
+                        -(order.get(x[1]["source"], 0) if isinstance(order, dict) else 0),
+                        x[0],
+                    )
+                )
+            bm = [anyties[0]]
         else:
             bm = []
     if debug is True:
@@ -2474,20 +2241,17 @@ def best_model_default(
 
 
 def solve_sub_loci(result):
-    # given a set of tuples (id, coords, length, index)
-    # {('contig_1-g4', (10518, 12217), 1699, 0), ('contig_1-snap.5', (10801, 16904), 6103, 1)}
-    # need to return non-overlapping coords to fill the locus space
-    keep = set()
-    sbl = sorted(list(result), key=lambda x: x[2], reverse=True)
-    keep.add(sbl[0])
+    # given a set of tuples (id, coords, score, index)
+    # return non-overlapping winners prioritized by highest score
+    if not result:
+        return []
+    keep = []
+    sbl = sorted(result, key=lambda x: (x[2], x[1][1] - x[1][0], x[0]), reverse=True)
+    keep.append(sbl[0])
     for x in sbl[1:]:
-        k_coords = list(list(zip(*keep))[1])
-        ovlps = []
-        for y in k_coords:
-            ovlps.append(get_overlap(x[1], y))
-        if len(set(ovlps)) == 1 and ovlps[0] == 0:
-            keep.add(x)
-    return list(keep)
+        if all(get_overlap(x[1], y[1]) == 0 for y in keep):
+            keep.append(x)
+    return keep
 
 
 def score_aggregator(
@@ -2601,80 +2365,47 @@ def cluster_by_aed(locus, score=0.005):
         the same cluster
     """
     distances = calculate_gene_distance(locus)
-    # try to cluster, dict is ordered so run through in order
-    clusters = {}  # start with identical models
-    seen = {}
+    clusters = {k: [] for k in distances}
+    seen = {k: k for k in distances}
     for k, v in distances.items():
-        # print(k, v)
-        if k in seen:
-            centroid = seen.get(k)
-        else:
-            centroid = k
+        centroid = seen[k]
         for g, a in v.items():
-            if g in seen:
-                centroid = seen.get(g)
             if a <= score:
-                if centroid == g:
+                g_centroid = seen[g]
+                if g_centroid == centroid:
                     continue
-                if centroid not in clusters:
-                    clusters[centroid] = [g]
-                else:
-                    if g not in clusters[centroid]:
-                        clusters[centroid].append(g)
-                seen[g] = centroid
-                if g in clusters:
-                    del clusters[g]
-            else:
-                if g not in clusters and g not in seen:
-                    clusters[g] = []
-    # print(clusters)
+                # Merge g_centroid's entire cluster into centroid and update seen map
+                members = [g_centroid] + clusters.pop(g_centroid, [])
+                for m in members:
+                    if m != centroid and m not in clusters[centroid]:
+                        clusters[centroid].append(m)
+                    seen[m] = centroid
     final = []
     accounted = 0
     for k, v in sorted(clusters.items(), key=lambda x: len(x[1]), reverse=True):
-        all = [k] + v
-        accounted += len(all)
-        final.append(all)
+        all_members = [k] + v
+        accounted += len(all_members)
+        final.append(all_members)
     assert len(locus["genes"]) == accounted
     return final
 
 
 def map_coords(g_coords, e_coords):
-    """
-    Map evidence coordinates onto gene model coordinates.
-
-    This function takes evidence coordinates (protein or transcript alignments) and maps them
-    onto gene model coordinates. It calculates the offset between each evidence coordinate
-    and the corresponding gene model coordinate, which is used to determine how well the
-    evidence aligns with the gene model.
-
-    Parameters:
-    -----------
-    g_coords : list
-        List of (start, end) coordinate tuples for the gene model's exons
-    e_coords : list
-        List of (start, end) coordinate tuples for the evidence alignments
-
-    Returns:
-    --------
-    list
-        List of lists, where each inner list contains the offset between an evidence
-        coordinate and the corresponding gene model coordinate. The list has the same
-        length as g_coords, with empty lists for gene model coordinates that don't
-        have a corresponding evidence coordinate.
-    """
-    # map the e_coords onto the g_coords
-    r = [
-        [],
-    ] * len(g_coords)
+    """Map evidence coordinates onto gene model coordinates."""
+    r = [[] for _ in range(len(g_coords))]
+    if not g_coords or not e_coords:
+        return r
     refInterlap = interlap.InterLap(g_coords)
     for e in e_coords:
-        if e in refInterlap:
-            hit = list(refInterlap.find(e))
-            if len(hit) > 1:
-                continue
-            i = g_coords.index(hit[0])
-            diff = np.subtract(e, hit[0])
-            r[i] = list(diff)
+        hits = list(refInterlap.find(e))
+        if not hits:
+            continue
+        if len(hits) > 1:
+            best_hit = max(hits, key=lambda h: get_overlap(e, h))
+        else:
+            best_hit = hits[0]
+        i = g_coords.index(best_hit)
+        r[i] = [e[0] - best_hit[0], e[1] - best_hit[1]]
     return r
 
 
@@ -2970,39 +2701,17 @@ def calculate_gene_distance(locus):
     return dist
 
 
-def src_scaling_factor(obj):
-    """
-    Calculate a scaling factor based on the diversity of gene prediction sources that agree.
-
-    This function analyzes the AED scores between gene models to determine how many different
-    gene prediction sources agree with each other. It returns a scaling factor that reflects
-    the proportion of unique sources that have only one model in agreement with others.
-
-    The scaling factor is used to adjust de novo distance scores to favor gene models that
-    have agreement across multiple different sources rather than multiple models from the
-    same source.
-
-    Parameters:
-    -----------
-    obj : dict
-        Dictionary mapping gene model names to their AED scores with other gene models
-
-    Returns:
-    --------
-    float
-        Scaling factor between 0 and 1, where 1 indicates all sources have only one model
-        in agreement with others, and lower values indicate multiple models from the same
-        source agree with others
-    """
-    # from the aed de novo distance, check how many other sources overlap with
+def src_scaling_factor(obj, gene_sources=None):
+    """Calculate a scaling factor based on diversity of agreeing prediction sources."""
     src = []
     for k, v in obj.items():
-        if v < 1.0:  # means some overlap
-            src.append(k.rsplit(".", 1)[-1])  # this works because src slug is appended to each name
+        if v < 1.0:
+            if gene_sources is not None and k in gene_sources:
+                src.append(gene_sources[k])
+            else:
+                src.append(k.rsplit(".", 1)[-1])
     dups = Counter(src)
     if len(dups) > 0:
-        # there are some legit cases where this is perhaps problematic....
-        # but we will return here a fraction of the srcs that are 1 and use as scaling factor
         ones = [x for x in dups.values() if x == 1]
         return len(ones) / len(dups)
     else:
@@ -3010,44 +2719,27 @@ def src_scaling_factor(obj):
 
 
 def de_novo_distance(locus):
-    """
-    Calculate a score for each gene model based on its similarity to other models.
-
-    This function evaluates each gene model in a locus by calculating its Annotation Edit
-    Distance (AED) with all other gene models in the locus. It then computes a score that
-    reflects how similar the gene model is to other models, with higher scores indicating
-    greater similarity.
-
-    This score is used as a proxy for prediction confidence when protein or transcript
-    evidence is not available. Gene models that have more agreement with other models
-    receive higher scores.
-
-    Parameters:
-    -----------
-    locus : dict
-        Dictionary containing gene models for a single locus
-        Required keys: 'genes'
-
-    Returns:
-    --------
-    dict
-        Dictionary mapping gene model names to their de novo distance scores
-    """
+    """Calculate a score for each gene model based on similarity to other models."""
     results = {}
-    if len(locus["genes"]) > 1:
-        # calculate a score for each gene based on AED similaritiy with other models
+    genes = locus.get("genes", [])
+    if not genes:
+        return results
+    gene_sources = {}
+    for g in genes:
+        if len(g) == 9:
+            gene_sources[g[2]] = g[3]
+        elif len(g) >= 4:
+            gene_sources[g[0]] = g[1]
+    if len(genes) > 1:
         distances = calculate_gene_distance(locus)
-        # add up the aeds, subtract total aed from total gene models
-        # idea here is that higher value is a model that has similarity with other predictions
-        # this is not as fine-grained as EVM's exon and splice site overlap method, where each exon/intron is evaluated
+        n_others = len(genes) - 1
         for k, v in distances.items():
             total = float(sum(v.values()))
-            # we can measure the sources of overlap via the unique slug in each value
-            scaling_factor = src_scaling_factor(v)
-            assert len(locus["genes"]) == len(v) + 1, "ERROR, AED distance calculation failed"
-            results[k] = ((len(locus["genes"])) - total) * scaling_factor
-    else:  # single gene, so value here is 0
-        geneID = locus["genes"][0][0]
+            scaling_factor = src_scaling_factor(v, gene_sources=gene_sources)
+            assert len(genes) == len(v) + 1, "ERROR, AED distance calculation failed"
+            results[k] = (n_others - total) * scaling_factor
+    else:
+        geneID = genes[0][2] if len(genes[0]) == 9 else genes[0][0]
         results[geneID] = 0.0
     return results
 
@@ -3168,12 +2860,13 @@ def gff_writer(input, output):
         counter = 1
         for k, d in list(sortedGenes.items()):
             locusTag = "CGM_{}".format(str(counter).zfill(6))
+            cds_coords = d.get("cds", d["coords"])
             if d["strand"] == "+":
                 sortedCoords = sorted(d["coords"], key=lambda tup: tup[0])
-                sortedCDS = sorted(d["cds"], key=lambda tup: tup[0])
+                sortedCDS = sorted(cds_coords, key=lambda tup: tup[0])
             else:
                 sortedCoords = sorted(d["coords"], key=lambda tup: tup[0], reverse=True)
-                sortedCDS = sorted(d["cds"], key=lambda tup: tup[0], reverse=True)
+                sortedCDS = sorted(cds_coords, key=lambda tup: tup[0], reverse=True)
             # Check if location is valid
             try:
                 g_start, g_end = d["location"]
@@ -3266,7 +2959,7 @@ def gff_writer(input, output):
                         )
                     )
             # now write the cds features
-            if "cds" in d:
+            if sortedCDS:
                 for x in range(0, len(sortedCDS)):
                     outfile.write(
                         "{}\tGFFtk\tCDS\t{}\t{}\t.\t{}\t{}\tID={}.cds;Parent={}.mrna;\n".format(

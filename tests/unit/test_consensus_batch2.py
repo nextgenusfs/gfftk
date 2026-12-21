@@ -69,7 +69,7 @@ class TestConsensusBatch2:
         fasta, gff = _write_competing_loci(tmp_path)
 
         with patch(
-            "gfftk.consensus.FASTA",
+            "gfftk.fasta.FASTA",
             side_effect=AssertionError("unused FASTA should not be loaded"),
         ):
             out_b = tmp_path / "prefer_b.gff3"

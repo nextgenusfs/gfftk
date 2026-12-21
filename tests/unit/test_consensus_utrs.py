@@ -2,8 +2,6 @@
 Unit tests for the UTR extension functionality in the consensus module.
 """
 
-from unittest.mock import MagicMock, patch
-
 from gfftk.consensus import check_intron_compatibility, extend_utrs, select_best_utrs
 
 
@@ -103,13 +101,8 @@ class TestUTRExtension:
         assert best_utrs is None
         assert method == "none"
 
-    @patch("gfftk.consensus.FASTA")
-    def test_extend_utrs_plus_strand(self, mock_fasta):
+    def test_extend_utrs_plus_strand(self):
         """Test UTR extension for plus strand genes."""
-        # Mock the FASTA class
-        mock_fasta_instance = MagicMock()
-        mock_fasta.return_value = mock_fasta_instance
-
         # Run the function
         result = extend_utrs(
             self.consensus_models,
@@ -138,13 +131,8 @@ class TestUTRExtension:
         # Check that the mRNA coordinates include UTRs
         assert len(result["gene1"]["coords"]) >= len(self.consensus_models["gene1"]["coords"])
 
-    @patch("gfftk.consensus.FASTA")
-    def test_extend_utrs_minus_strand(self, mock_fasta):
+    def test_extend_utrs_minus_strand(self):
         """Test UTR extension for minus strand genes."""
-        # Mock the FASTA class
-        mock_fasta_instance = MagicMock()
-        mock_fasta.return_value = mock_fasta_instance
-
         # Run the function
         result = extend_utrs(
             self.consensus_models,
@@ -171,13 +159,8 @@ class TestUTRExtension:
         # Just check that they exist and have the same number of exons
         assert len(result["gene2"]["cds"]) == len(self.consensus_models["gene2"]["coords"])
 
-    @patch("gfftk.consensus.FASTA")
-    def test_extend_utrs_no_transcripts(self, mock_fasta):
+    def test_extend_utrs_no_transcripts(self):
         """Test UTR extension with no matching transcripts."""
-        # Mock the FASTA class
-        mock_fasta_instance = MagicMock()
-        mock_fasta.return_value = mock_fasta_instance
-
         # Create a gene with no matching transcripts
         models = {
             "gene3": {
@@ -209,13 +192,8 @@ class TestUTRExtension:
         assert "cds" in result["gene3"]
         assert result["gene3"]["cds"] == models["gene3"]["coords"]
 
-    @patch("gfftk.consensus.FASTA")
-    def test_extend_utrs_incompatible_transcripts(self, mock_fasta):
+    def test_extend_utrs_incompatible_transcripts(self):
         """Test UTR extension with incompatible transcripts."""
-        # Mock the FASTA class
-        mock_fasta_instance = MagicMock()
-        mock_fasta.return_value = mock_fasta_instance
-
         # Add an incompatible transcript
         self.transcript_alignments["incompatible"] = {
             "contig": "contig1",

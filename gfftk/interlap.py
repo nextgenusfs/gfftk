@@ -92,16 +92,14 @@ Test every item in the InterLap. These 50K queries take < 0.5 seconds:
 """
 
 from itertools import groupby
+from numbers import Integral
 from operator import itemgetter
 
 __all__ = ["InterLap"]
 
 __version__ = "0.2.6"
 
-try:
-    int_types = (int, int)
-except NameError:
-    int_types = (int,)
+int_types = (int, Integral)
 
 ######################################
 
@@ -137,19 +135,28 @@ class InterLap(object):
 
     def __init__(self, ranges=()):
         """The ranges are tuples of (start, end, *whatever)."""
-        self._iset = sorted(ranges)
-        self._maxlen = max(r[1] - r[0] for r in (ranges or [[0, 0]]))
+        ranges_list = list(ranges)
+        self._iset = sorted(ranges_list, key=itemgetter(0, 1))
+        self._maxlen = max((r[1] - r[0] + 1 for r in self._iset), default=0)
 
     def add(self, ranges):
         r"""Add a single (or many) [start, end, \*] item to the tree."""
-        if len(ranges) and isinstance(ranges[0], int_types):
+        if not isinstance(ranges, (list, tuple)):
+            ranges = list(ranges)
+        if not ranges:
+            return
+        if isinstance(ranges[0], int_types):
             ranges = [ranges]
+        else:
+            ranges = list(ranges)
+            if not ranges:
+                return
         iset = self._iset
         self._maxlen = max(self._maxlen, max(r[1] - r[0] + 1 for r in ranges))
 
         if len(ranges) > 30 or len(iset) < len(ranges):
             iset.extend(ranges)
-            iset.sort()
+            iset.sort(key=itemgetter(0, 1))
         else:
             for o in ranges:
                 iset.insert(binsearch_left_start(iset, o[0], 0, len(iset)), o)
@@ -172,14 +179,18 @@ class InterLap(object):
 
     def closest(self, other):
         iset = self._iset
-        left_idx = binsearch_left_start(iset, other[0] - self._maxlen, 0, len(iset))
-        right_idx = binsearch_right_end(iset, other[1], 0, len(iset))
-        left_idx, right_idx = max(0, left_idx - 1), min(len(iset), right_idx + 2)
+        n = len(iset)
+        if n == 0:
+            return
+        left_idx = binsearch_left_start(iset, other[0] - self._maxlen, 0, n)
+        right_idx = binsearch_right_end(iset, other[1], 0, n)
+        left_idx = max(0, min(left_idx - 1, n - 1))
+        right_idx = min(n, max(right_idx + 2, left_idx + 1))
 
-        while right_idx < len(iset) and iset[right_idx - 1][0] == iset[right_idx][0]:
+        while right_idx < n and iset[right_idx - 1][0] == iset[right_idx][0]:
             right_idx += 1
 
-        while left_idx > 1 and iset[left_idx][1] == iset[left_idx + 1][1]:
+        while left_idx > 0 and left_idx + 1 < n and iset[left_idx][1] == iset[left_idx + 1][1]:
             left_idx -= 1
         iopts = iset[left_idx:right_idx]
         ovls = [s for s in iopts if s[0] <= other[1] and s[1] >= other[0]]
@@ -187,8 +198,19 @@ class InterLap(object):
             for o in ovls:
                 yield o
         else:
-            iopts = sorted([(min(abs(i[0] - other[1]), abs(other[0] - i[1])), i) for i in iopts])
-            for _, g in groupby(iopts, itemgetter(0)):
+            # Ensure nearest upstream/downstream intervals are included even when far away
+            candidates = list(iopts)
+            if not candidates:
+                candidates = [iset[min(left_idx, n - 1)]]
+            # If the nearest candidate is strictly to the left of other, also scan left for
+            # any longer upstream interval ending closer to other[0]
+            if left_idx > 0 and iset[left_idx - 1][1] >= other[0] - self._maxlen:
+                candidates.append(iset[left_idx - 1])
+            scored = sorted(
+                [(min(abs(i[0] - other[1]), abs(other[0] - i[1])), i) for i in candidates],
+                key=itemgetter(0),
+            )
+            for _, g in groupby(scored, itemgetter(0)):
                 # only yield the closest intervals
                 for _, ival in g:
                     yield ival
@@ -247,15 +269,15 @@ def reduce(args):
     [(2, 10)]
     """
     if len(args) < 2:
-        return args
-    args.sort()
-    ret = [args[0]]
-    for next_i, (_, e) in enumerate(args, start=1):
-        if next_i == len(args):
+        return list(args)
+    sorted_args = sorted(args)
+    ret = [sorted_args[0]]
+    for next_i, (_, e) in enumerate(sorted_args, start=1):
+        if next_i == len(sorted_args):
             ret[-1] = ret[-1][0], max(ret[-1][1], e)
             break
 
-        ns, ne = args[next_i]
+        ns, ne = sorted_args[next_i]
         if e > ns or ret[-1][1] > ns:
             ret[-1] = ret[-1][0], max(e, ne, ret[-1][1])
         else:
