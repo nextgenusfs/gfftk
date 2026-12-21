@@ -122,13 +122,12 @@ class TestPAF:
         # Should have 1 exon
         assert len(exons) == 1
 
-        # Exon should start at 1001 and end at 1107 (1001 + 50 + 4 + 10 + 3 + 40 - 1)
-        # The -1 is because of 0-based indexing
-        assert exons[0] == (1001, 1107)
+        # Exon should start at 1001 and end at 1104 (50 + 4 del + 10 + 40 = 104 ref bp; +cta is query-only)
+        assert exons[0] == (1001, 1104)
 
-        # Query coordinates should match
+        # Query coordinates cover 50 + 10 + 3 ins + 40 = 103 query bp
         assert len(query) == 1
-        assert query[0] == (0, 100)
+        assert query[0] == (0, 103)
 
         # No splice sites, so proper_splice should be True
         assert proper_splice is True

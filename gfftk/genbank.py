@@ -33,245 +33,259 @@ def tbl2dict(inputfile, fasta, annotation=False, table=1, debug=False):
     else:
         infile = zopen(inputfile)
     contig = ""
-    for item in readBlocks2(infile, ">Feature", "\tgene\n"):
-        if item[0].startswith(">Feature"):  # this will be contig header block
-            contig = item[0].rstrip().split(" ")[-1]
-        else:  # these are all gene model blocks
-            (
-                geneID,
-                Name,
-                type,
-                start,
-                end,
-                fivepartial,
-                threepartial,
-                strand,
-                location,
-            ) = (None,) * 9
-            codon_start = []
-            transcriptID = []
-            proteinID = []
-            synonyms = []
-            product = []
-            phase = "?"
-            first, firstpartial, second, secondpartial = (False,) * 4
-            position = None
-            # check number of transcripts
-            tNum = 0
-            for z in item:
-                if z.startswith("\t\t\ttranscript_id"):
-                    tNum += 1
-            if tNum > 0:
-                tNum = int(tNum / 2)
-            if tNum == 0:
-                tNum = 1
-            # setup lists for transcripts
-            mRNA = [[] for y in range(tNum)]
-            CDS = [[] for y in range(tNum)]
-            note = [[] for y in range(tNum)]
-            dbxref = [[] for y in range(tNum)]
-            ECnum = [[] for y in range(tNum)]
-            go_terms = [[] for y in range(tNum)]
-            fivepartial = [
-                False,
-            ] * tNum
-            threepartial = [
-                False,
-            ] * tNum
-            currentNum = 0
-            for x in item:
-                exonF, exonR, cdsF, cdsR, cols = (None,) * 5
-                if x.endswith("\tgene\n") and not position:
-                    cols = x.strip().split("\t")
-                    position = "gene"
-                    if cols[0].startswith("<"):
-                        first = int(cols[0].split("<")[-1])
+    try:
+        for item in readBlocks2(infile, ">Feature", "\tgene\n"):
+            if not item:
+                continue
+            if item[0].startswith(">Feature"):  # this will be contig header block
+                parts = item[0].rstrip().split()
+                contig = parts[1] if len(parts) >= 2 else parts[0]
+            else:  # these are all gene model blocks
+                (
+                    geneID,
+                    Name,
+                    type,
+                    start,
+                    end,
+                    fivepartial,
+                    threepartial,
+                    strand,
+                    location,
+                ) = (None,) * 9
+                codon_start = []
+                transcriptID = []
+                proteinID = []
+                synonyms = []
+                product = []
+                phase = "?"
+                first, firstpartial, second, secondpartial = (False,) * 4
+                position = None
+                # check number of transcripts
+                tNum = 0
+                for z in item:
+                    if z.startswith("\t\t\ttranscript_id"):
+                        tNum += 1
+                if tNum > 0:
+                    tNum = int(tNum / 2)
+                if tNum == 0:
+                    tNum = 1
+                # setup lists for transcripts
+                mRNA = [[] for y in range(tNum)]
+                CDS = [[] for y in range(tNum)]
+                note = [[] for y in range(tNum)]
+                dbxref = [[] for y in range(tNum)]
+                ECnum = [[] for y in range(tNum)]
+                go_terms = [[] for y in range(tNum)]
+                fivepartial = [
+                    False,
+                ] * tNum
+                threepartial = [
+                    False,
+                ] * tNum
+                currentNum = 0
+                for x in item:
+                    exonF, exonR, cdsF, cdsR, cols = (None,) * 5
+                    if x.endswith("\tgene\n") and not position:
+                        cols = x.strip().split("\t")
+                        position = "gene"
+                        if cols[0].startswith("<"):
+                            first = int(cols[0].split("<")[-1])
+                        else:
+                            first = int(cols[0])
+                        if cols[1].startswith(">"):
+                            second = int(cols[1].split(">")[-1])
+                        else:
+                            second = int(cols[1])
+                        if first < second:
+                            start = first
+                            end = second
+                            strand = "+"
+                        else:
+                            start = second
+                            end = first
+                            strand = "-"
+                        location = (start, end)
+                    elif x.startswith("\t\t\tgene\t"):
+                        Name = x.strip().split("\t")[-1]
+                    elif x.startswith("\t\t\tlocus_tag\t"):
+                        geneID = x.strip().split("\t")[-1]
+                    elif x.endswith("\ttRNA\n") and x.count("\t") == 2 and position == "gene":
+                        type = "tRNA"
+                        position = "tRNA"
+                        cols = x.strip().split("\t")
+                        exonF = int(cols[0].replace("<", ""))
+                        exonR = int(cols[1].replace(">", ""))
+                        if strand == "+":
+                            mRNA[currentNum].append((exonF, exonR))
+                        else:
+                            mRNA[currentNum].append((exonR, exonF))
+                    elif x.endswith("\tncRNA\n") and x.count("\t") == 2 and position == "gene":
+                        type = "ncRNA"
+                        position = "ncRNA"
+                        cols = x.strip().split("\t")
+                        exonF = int(cols[0].replace("<", ""))
+                        exonR = int(cols[1].replace(">", ""))
+                        if strand == "+":
+                            mRNA[currentNum].append((exonF, exonR))
+                        else:
+                            mRNA[currentNum].append((exonR, exonF))
+                    elif x.endswith("\trRNA\n") and x.count("\t") == 2 and position == "gene":
+                        type = "rRNA"
+                        position = "rRNA"
+                        cols = x.strip().split("\t")
+                        exonF = int(cols[0].replace("<", ""))
+                        exonR = int(cols[1].replace(">", ""))
+                        if strand == "+":
+                            mRNA[currentNum].append((exonF, exonR))
+                        else:
+                            mRNA[currentNum].append((exonR, exonF))
+                    elif x.endswith("\tmRNA\n") and x.count("\t") == 2:
+                        if position == "CDS":
+                            currentNum += 1
+                        elif position == "gene":
+                            type = "mRNA"
+                        position = "mRNA"
+                        cols = x.strip().split("\t")
+                        exonF = int(cols[0].replace("<", ""))
+                        exonR = int(cols[1].replace(">", ""))
+                        if strand == "+":
+                            mRNA[currentNum].append((exonF, exonR))
+                        else:
+                            mRNA[currentNum].append((exonR, exonF))
+                    elif x.endswith("\tCDS\n") and x.count("\t") == 2:
+                        if type is None:
+                            type = "mRNA"
+                        position = "CDS"
+                        cols = x.strip().split("\t")
+                        cdsF = int(cols[0].replace("<", ""))
+                        cdsR = int(cols[1].replace(">", ""))
+                        if strand == "+":
+                            CDS[currentNum].append((cdsF, cdsR))
+                        else:
+                            CDS[currentNum].append((cdsR, cdsF))
+                    elif x.startswith("\t\t\tcodon_start\t"):
+                        cNum = int(x.strip().split("\t")[-1])
+                        codon_start.append(cNum)
+                        phase = cNum - 1
+                    elif x.startswith("\t\t\tproduct\t") and position != "mRNA":
+                        product.append(x.strip().split("\t")[-1])
+                    elif x.startswith("\t\t\ttranscript_id\t"):
+                        tID = x.strip().split("|")[-1]
+                        if "_mrna" in tID:
+                            tID = tID.replace("_mrna", "")
+                        if tID not in transcriptID:
+                            transcriptID.append(tID)
+                    elif x.startswith("\t\t\tprotein_id\t"):
+                        pID = x.strip().split("|")[-1]
+                        if pID not in proteinID:
+                            proteinID.append(pID)
+                    elif x.startswith("\t\t\tgene_synonym\t"):
+                        synonyms.append(x.strip().split("\t")[-1])
+                    elif x.startswith("\t\t\tgo_"):  # go terms
+                        go_terms[currentNum].append("GO:{:}".format(x.strip().split("|")[1]))
+                    elif x.startswith("\t\t\tnote\t"):
+                        note[currentNum].append(x.strip().split("\t")[-1])
+                    elif x.startswith("\t\t\tdb_xref\t"):
+                        dbxref[currentNum].append(x.strip().split("\t")[-1])
+                    elif x.startswith("\t\t\tEC_number\t"):
+                        ECnum[currentNum].append(x.strip().split("\t")[-1])
+                    elif position == "mRNA" and x.count("\t") == 1:
+                        cols = x.strip().split("\t")
+                        exonF = int(cols[0].replace("<", ""))
+                        exonR = int(cols[1].replace(">", ""))
+                        if strand == "+":
+                            mRNA[currentNum].append((exonF, exonR))
+                        else:
+                            mRNA[currentNum].append((exonR, exonF))
+                    elif position in ["tRNA", "ncRNA", "rRNA"] and x.count("\t") == 1:
+                        cols = x.strip().split("\t")
+                        exonF = int(cols[0].replace("<", ""))
+                        exonR = int(cols[1].replace(">", ""))
+                        if strand == "+":
+                            mRNA[currentNum].append((exonF, exonR))
+                        else:
+                            mRNA[currentNum].append((exonR, exonF))
+                    elif position == "CDS" and x.count("\t") == 1:
+                        cols = x.strip().split("\t")
+                        cdsF = int(cols[0].replace("<", ""))
+                        cdsR = int(cols[1].replace(">", ""))
+                        if strand == "+":
+                            CDS[currentNum].append((cdsF, cdsR))
+                        else:
+                            CDS[currentNum].append((cdsR, cdsF))
+                if geneID not in annotation:
+                    if type in ["tRNA", "ncRNA", "rRNA"]:
+                        annotation[geneID] = {
+                            "name": Name,
+                            "type": [
+                                type,
+                            ]
+                            * tNum,
+                            "transcript": [],
+                            "cds_transcript": [],
+                            "protein": [],
+                            "5UTR": [[]],
+                            "3UTR": [[]],
+                            "codon_start": codon_start,
+                            "ids": [geneID + "-T1"],
+                            "CDS": CDS,
+                            "mRNA": mRNA,
+                            "strand": strand,
+                            "gene_synonym": synonyms,
+                            "location": location,
+                            "contig": contig,
+                            "product": product,
+                            "source": "GFFtk",
+                            "phase": [phase],
+                            "db_xref": dbxref,
+                            "go_terms": go_terms,
+                            "EC_number": ECnum,
+                            "note": note,
+                            "partialStart": [True],
+                            "partialStop": [True],
+                            "pseudo": False,
+                        }
                     else:
-                        first = int(cols[0])
-                    if cols[1].startswith(">"):
-                        second = int(cols[1].split(">")[-1])
-                    else:
-                        second = int(cols[1])
-                    if first < second:
-                        start = first
-                        end = second
-                        strand = "+"
-                    else:
-                        start = second
-                        end = first
-                        strand = "-"
-                    location = (start, end)
-                elif x.startswith("\t\t\tgene\t"):
-                    Name = x.strip().split("\t")[-1]
-                elif x.startswith("\t\t\tlocus_tag\t"):
-                    geneID = x.strip().split("\t")[-1]
-                elif x.endswith("\ttRNA\n") and x.count("\t") == 2 and position == "gene":
-                    type = "tRNA"
-                    position = "tRNA"
-                    cols = x.strip().split("\t")
-                    exonF = int(cols[0].replace("<", ""))
-                    exonR = int(cols[1].replace(">", ""))
-                    if strand == "+":
-                        mRNA[currentNum].append((exonF, exonR))
-                    else:
-                        mRNA[currentNum].append((exonR, exonF))
-                elif x.endswith("\tncRNA\n") and x.count("\t") == 2 and position == "gene":
-                    type = "ncRNA"
-                    position = "ncRNA"
-                    cols = x.strip().split("\t")
-                    exonF = int(cols[0].replace("<", ""))
-                    exonR = int(cols[1].replace(">", ""))
-                    if strand == "+":
-                        mRNA[currentNum].append((exonF, exonR))
-                    else:
-                        mRNA[currentNum].append((exonR, exonF))
-                elif x.endswith("\trRNA\n") and x.count("\t") == 2 and position == "gene":
-                    type = "rRNA"
-                    position = "rRNA"
-                    cols = x.strip().split("\t")
-                    exonF = int(cols[0].replace("<", ""))
-                    exonR = int(cols[1].replace(">", ""))
-                    if strand == "+":
-                        mRNA[currentNum].append((exonF, exonR))
-                    else:
-                        mRNA[currentNum].append((exonR, exonF))
-                elif x.endswith("\tmRNA\n") and x.count("\t") == 2:
-                    if position == "CDS":
-                        currentNum += 1
-                    elif position == "gene":
-                        type = "mRNA"
-                    position = "mRNA"
-                    cols = x.strip().split("\t")
-                    exonF = int(cols[0].replace("<", ""))
-                    exonR = int(cols[1].replace(">", ""))
-                    if strand == "+":
-                        mRNA[currentNum].append((exonF, exonR))
-                    else:
-                        mRNA[currentNum].append((exonR, exonF))
-                elif x.endswith("\tCDS\n") and x.count("\t") == 2:
-                    position = "CDS"
-                    cols = x.strip().split("\t")
-                    cdsF = int(cols[0].replace("<", ""))
-                    cdsR = int(cols[1].replace(">", ""))
-                    if strand == "+":
-                        CDS[currentNum].append((cdsF, cdsR))
-                    else:
-                        CDS[currentNum].append((cdsR, cdsF))
-                elif x.startswith("\t\t\tcodon_start\t"):
-                    cNum = int(x.strip().split("\t")[-1])
-                    codon_start.append(cNum)
-                    phase = cNum - 1
-                elif x.startswith("\t\t\tproduct\t") and position != "mRNA":
-                    product.append(x.strip().split("\t")[-1])
-                elif x.startswith("\t\t\ttranscript_id\t"):
-                    tID = x.strip().split("|")[-1]
-                    if "_mrna" in tID:
-                        tID = tID.replace("_mrna", "")
-                    if tID not in transcriptID:
-                        transcriptID.append(tID)
-                elif x.startswith("\t\t\tprotein_id\t"):
-                    pID = x.strip().split("|")[-1]
-                    if pID not in proteinID:
-                        proteinID.append(pID)
-                elif x.startswith("\t\t\tgene_synonym\t"):
-                    synonyms.append(x.strip().split("\t")[-1])
-                elif x.startswith("\t\t\tgo_"):  # go terms
-                    go_terms[currentNum].append("GO:{:}".format(x.strip().split("|")[1]))
-                elif x.startswith("\t\t\tnote\t"):
-                    note[currentNum].append(x.strip().split("\t")[-1])
-                elif x.startswith("\t\t\tdb_xref\t"):
-                    dbxref[currentNum].append(x.strip().split("\t")[-1])
-                elif x.startswith("\t\t\tEC_number\t"):
-                    ECnum[currentNum].append(x.strip().split("\t")[-1])
-                elif position == "mRNA" and x.count("\t") == 1:
-                    cols = x.strip().split("\t")
-                    exonF = int(cols[0].replace("<", ""))
-                    exonR = int(cols[1].replace(">", ""))
-                    if strand == "+":
-                        mRNA[currentNum].append((exonF, exonR))
-                    else:
-                        mRNA[currentNum].append((exonR, exonF))
-                elif position in ["tRNA", "ncRNA", "rRNA"] and x.count("\t") == 1:
-                    cols = x.strip().split("\t")
-                    exonF = int(cols[0].replace("<", ""))
-                    exonR = int(cols[1].replace(">", ""))
-                    if strand == "+":
-                        mRNA[currentNum].append((exonF, exonR))
-                    else:
-                        mRNA[currentNum].append((exonR, exonF))
-                elif position == "CDS" and x.count("\t") == 1:
-                    cols = x.strip().split("\t")
-                    cdsF = int(cols[0].replace("<", ""))
-                    cdsR = int(cols[1].replace(">", ""))
-                    if strand == "+":
-                        CDS[currentNum].append((cdsF, cdsR))
-                    else:
-                        CDS[currentNum].append((cdsR, cdsF))
-            if geneID not in annotation:
-                if type in ["tRNA", "ncRNA", "rRNA"]:
-                    annotation[geneID] = {
-                        "name": Name,
-                        "type": [
-                            type,
-                        ]
-                        * tNum,
-                        "transcript": [],
-                        "cds_transcript": [],
-                        "protein": [],
-                        "5UTR": [[]],
-                        "3UTR": [[]],
-                        "codon_start": codon_start,
-                        "ids": [geneID + "-T1"],
-                        "CDS": CDS,
-                        "mRNA": mRNA,
-                        "strand": strand,
-                        "gene_synonym": synonyms,
-                        "location": location,
-                        "contig": contig,
-                        "product": product,
-                        "source": "GFFtk",
-                        "phase": [phase],
-                        "db_xref": dbxref,
-                        "go_terms": go_terms,
-                        "EC_number": ECnum,
-                        "note": note,
-                        "partialStart": [True],
-                        "partialStop": [True],
-                        "pseudo": False,
-                    }
-                else:
-                    annotation[geneID] = {
-                        "name": Name,
-                        "type": [
-                            type,
-                        ]
-                        * tNum,
-                        "transcript": [],
-                        "cds_transcript": [],
-                        "protein": [],
-                        "5UTR": [],
-                        "3UTR": [],
-                        "codon_start": codon_start,
-                        "ids": proteinID,
-                        "CDS": CDS,
-                        "mRNA": mRNA,
-                        "strand": strand,
-                        "gene_synonym": synonyms,
-                        "location": location,
-                        "contig": contig,
-                        "product": product,
-                        "source": "GFFtk",
-                        "phase": [phase],
-                        "db_xref": dbxref,
-                        "go_terms": go_terms,
-                        "EC_number": ECnum,
-                        "note": note,
-                        "partialStart": fivepartial,
-                        "partialStop": threepartial,
-                        "pseudo": False,
-                    }
-    if not isinstance(inputfile, io.BytesIO):
-        infile.close()
+                        if not proteinID:
+                            if transcriptID:
+                                proteinID = list(transcriptID)
+                            elif geneID:
+                                proteinID = [f"{geneID}-T{idx + 1}" for idx in range(tNum)]
+                        while len(codon_start) < len(proteinID):
+                            codon_start.append(1)
+                        annotation[geneID] = {
+                            "name": Name,
+                            "type": [
+                                type,
+                            ]
+                            * tNum,
+                            "transcript": [],
+                            "cds_transcript": [],
+                            "protein": [],
+                            "5UTR": [],
+                            "3UTR": [],
+                            "codon_start": codon_start,
+                            "ids": proteinID,
+                            "CDS": CDS,
+                            "mRNA": mRNA,
+                            "strand": strand,
+                            "gene_synonym": synonyms,
+                            "location": location,
+                            "contig": contig,
+                            "product": product,
+                            "source": "GFFtk",
+                            "phase": [phase],
+                            "db_xref": dbxref,
+                            "go_terms": go_terms,
+                            "EC_number": ECnum,
+                            "note": note,
+                            "partialStart": fivepartial,
+                            "partialStop": threepartial,
+                            "pseudo": False,
+                        }
+    finally:
+        if not isinstance(inputfile, (io.BytesIO, io.StringIO)):
+            infile.close()
     # now we need to sort coordinates, get protein/transcript sequences and capture UTRs
     SeqRecords = fasta2dict(fasta)
     for k, v in list(annotation.items()):
@@ -282,6 +296,8 @@ def tbl2dict(inputfile, fasta, annotation=False, table=1, debug=False):
                 featuretype = v["type"][i]
             except IndexError:
                 featuretype = v["type"][0]
+            if featuretype == "mRNA" and not v["mRNA"][i] and v["CDS"][i]:
+                annotation[k]["mRNA"][i] = list(v["CDS"][i])
             if featuretype in ["mRNA", "tRNA", "ncRNA", "rRNA"]:
                 if v["strand"] == "+":
                     sortedExons = sorted(v["mRNA"][i], key=lambda tup: tup[0])
@@ -296,19 +312,20 @@ def tbl2dict(inputfile, fasta, annotation=False, table=1, debug=False):
                 else:
                     sortedCDS = sorted(v["CDS"][i], key=lambda tup: tup[0], reverse=True)
                 cdsSeq = getSeqRegions(SeqRecords, v["contig"], sortedCDS)
+                cs_val = v["codon_start"][i] if i < len(v["codon_start"]) else 1
                 # If the translation starts in middle of a codon,
                 # we need to truncate the CDS seq either at start or end
                 # depending on strand.
-                if v["codon_start"][i] > 1:
+                if cs_val > 1:
                     if v["strand"] == "+":
                         # drop first N bases based on codon_start
                         # to reflect the translation frame
-                        cdsSeq = cdsSeq[v["codon_start"][i] - 1 :]
+                        cdsSeq = cdsSeq[cs_val - 1 :]
                     elif v["strand"] == "-":
                         # drop last N bases based on codon_start
                         # to reflect the translation frame (because this is
                         # is reverse strand gene)
-                        endTrunc = len(cdsSeq) - (v["codon_start"][i] - 1)
+                        endTrunc = len(cdsSeq) - (cs_val - 1)
                         cdsSeq = cdsSeq[0:endTrunc]
                     else:
                         # could trigger more of a warning/error
@@ -316,23 +333,26 @@ def tbl2dict(inputfile, fasta, annotation=False, table=1, debug=False):
                 annotation[k]["cds_transcript"].append(cdsSeq)
                 annotation[k]["CDS"][i] = sortedCDS
                 protSeq = translate(cdsSeq, v["strand"], 0, table=table)
+                annotation[k]["protein"].append(protSeq)
                 if protSeq:
-                    annotation[k]["protein"].append(protSeq)
                     if protSeq.endswith("*"):
                         annotation[k]["partialStop"][i] = False
                     else:
                         annotation[k]["partialStop"][i] = True
-                    if v["codon_start"][i] == 1 and protSeq.startswith("M"):
+                    if cs_val == 1 and protSeq.startswith("M"):
                         annotation[k]["partialStart"][i] = False
                     else:
                         annotation[k]["partialStart"][i] = True
+                else:
+                    annotation[k]["partialStop"][i] = True
+                    annotation[k]["partialStart"][i] = True
                 # get UTRs
                 try:
                     FiveUTR, ThreeUTR = findUTRs(sortedCDS, sortedExons, v["strand"])
                     annotation[k]["5UTR"].append(FiveUTR)
                     annotation[k]["3UTR"].append(ThreeUTR)
                 except ValueError:
-                    errors.append("ERROR", k, v)
+                    errors.append(("ERROR", k, v))
     if debug:
         if len(errors) > 0:
             for e in errors:
@@ -367,11 +387,11 @@ def findUTRs(cds, mrna, strand):
                 else:
                     diff = np.subtract(x, hit[0])
                     if strand == "+":
-                        if int(diff[0]) < 1 and int(diff[1]) == 0:
+                        if int(diff[0]) < 0 and int(diff[1]) == 0:
                             FiveUTR.append((x[0], hit[0][0] - 1))
-                        elif int(diff[1]) > 1 and int(diff[0]) == 0:
+                        elif int(diff[1]) > 0 and int(diff[0]) == 0:
                             ThreeUTR.append((hit[0][1] + 1, x[1]))
-                        elif int(diff[0]) < 1 and int(diff[1]) > 1:
+                        elif int(diff[0]) < 0 and int(diff[1]) > 0:
                             FiveUTR.append((x[0], hit[0][0] - 1))
                             ThreeUTR.append((hit[0][1] + 1, x[1]))
                     else:
@@ -390,7 +410,11 @@ def duplicate_coords(cds):
     # return tuple of identical indices
     d = set()
     for i in range(len(cds)):
+        if not cds[i]:
+            continue
         for j in range(i + 1, len(cds)):
+            if not cds[j]:
+                continue
             if cds[i] == cds[j]:
                 d.add(j)
     return list(d)
@@ -400,7 +424,7 @@ def drop_alt_coords(info, idxs):
     # given a dict of a gene model, drop the indexes in the idxs list
     new_info = {}
     for k, v in info.items():
-        if isinstance(v, list):
+        if isinstance(v, list) and k != "gene_synonym":
             new_info[k] = [i for j, i in enumerate(v) if j not in idxs]
         else:
             new_info[k] = v
@@ -435,12 +459,15 @@ def dict2tbl(
         # go_process proteolysis|0006508||IEA
         # go_component   nucleus|0005634||IEA
         if id in goDict:
-            if goDict[id]["namespace"] == "biological_process":
+            ns = goDict[id].get("namespace")
+            if ns == "biological_process":
                 base = "go_process"
-            elif goDict[id]["namespace"] == "molecular_function":
+            elif ns == "molecular_function":
                 base = "go_function"
-            elif goDict[id]["namespace"] == "cellular_component":
+            elif ns == "cellular_component":
                 base = "go_component"
+            else:
+                return False
             reformatted = "\t\t\t{:}\t{:}|{:}||IEA".format(
                 base, goDict[id]["name"], id.replace("GO:", "")
             )
@@ -459,313 +486,293 @@ def dict2tbl(
     else:
         tbl = sys.stdout
     # now convert to tbl format
-    for k, v in natsorted(list(scaff2genes.items())):
-        tbl.write(">Feature %s\n" % k)
-        tbl.write("1\t%s\tREFERENCE\n" % scaffLen.get(k))
-        tbl.write("\t\t\t%s\t%s\n" % (SeqCenter, SeqRefNum))
-        for genes in v:  # now loop through each gene on the scaffold
-            if genes in skipList:
-                continue
-            # single funannotate standard dictionary
-            geneInfo = genesDict.get(genes)
-            # gbk has parsing issues if alt transcript has same CDS, so find and remove
-            dups = duplicate_coords(geneInfo["CDS"])
-            if len(dups) > 0:
-                geneInfo = drop_alt_coords(geneInfo, dups)
-                duplicates += len(dups)
-            if not geneInfo["ids"]:
-                continue
-            if not len(geneInfo["ids"]) == len(geneInfo["mRNA"]) == len(geneInfo["CDS"]):
-                continue
-            # print(genes, geneInfo['note'])
-            # check for partial models
-            if True in geneInfo["partialStart"]:
-                ps = "<"
-            else:
-                ps = ""
-            if True in geneInfo["partialStop"]:
-                pss = ">"
-            else:
-                pss = ""
-            # now write gene model
-            if geneInfo["strand"] == "+":
-                tbl.write(
-                    "%s%i\t%s%i\tgene\n"
-                    % (ps, geneInfo["location"][0], pss, geneInfo["location"][1])
-                )
-                if annotations:
-                    if geneInfo["name"]:
-                        tbl.write("\t\t\tgene\t%s\n" % geneInfo["name"])
-                    if geneInfo["gene_synonym"]:
-                        for alias in geneInfo["gene_synonym"]:
-                            tbl.write("\t\t\tgene_synonym\t%s\n" % alias)
-                tbl.write("\t\t\tlocus_tag\t%s\n" % genes)
-            else:
-                tbl.write(
-                    "%s%i\t%s%i\tgene\n"
-                    % (ps, geneInfo["location"][1], pss, geneInfo["location"][0])
-                )
-                if annotations:
-                    if geneInfo["name"]:
-                        tbl.write("\t\t\tgene\t%s\n" % geneInfo["name"])
-                    if geneInfo["gene_synonym"]:
-                        for alias in geneInfo["gene_synonym"]:
-                            tbl.write("\t\t\tgene_synonym\t%s\n" % alias)
-                tbl.write("\t\t\tlocus_tag\t%s\n" % genes)
-
-            # now will output the gene models with -T1, -T2, -T3 annotations based on expression values
-            # means need to get the order
-            order = []
-            # multiple transcripts, so get order of highest TPM
-            if len(geneInfo["ids"]) > 1:
-                tpms = []
-                for num, tpm in enumerate(geneInfo["note"]):
-                    for item in tpm:
-                        if item.startswith("TPM:"):
-                            value = float(item.split(":")[-1])
-                            tpms.append((value, num))
-                if len(tpms) > 0:
-                    for x in sorted(tpms, reverse=True):
-                        order.append(x[1])
-                else:
-                    order = list(range(0, len(geneInfo["ids"])))
-            else:
-                order.append(0)
-            for num, i in enumerate(order):  # now write mRNA and CDS features
-                if external:
-                    protein_id = geneInfo["ids"][i]
-                else:
-                    protein_id = genes + "-T" + str(num + 1)
-                if geneInfo["type"][i] in ["mRNA", "ncRNA"]:
+    try:
+        for k, v in natsorted(list(scaff2genes.items())):
+            tbl.write(">Feature %s\n" % k)
+            tbl.write("1\t%s\tREFERENCE\n" % scaffLen.get(k))
+            tbl.write("\t\t\t%s\t%s\n" % (SeqCenter, SeqRefNum))
+            for genes in v:  # now loop through each gene on the scaffold
+                if genes in skipList:
+                    continue
+                # single funannotate standard dictionary
+                geneInfo = genesDict.get(genes)
+                # gbk has parsing issues if alt transcript has same CDS, so find and remove
+                dups = duplicate_coords(geneInfo["CDS"])
+                if len(dups) > 0:
+                    geneInfo = drop_alt_coords(geneInfo, dups)
+                    duplicates += len(dups)
+                if not geneInfo["ids"]:
+                    continue
+                if not len(geneInfo["ids"]) == len(geneInfo["mRNA"]) == len(geneInfo["CDS"]):
+                    continue
+                # check for partial models
+                if True in geneInfo["partialStart"]:
                     ps = "<"
+                else:
+                    ps = ""
+                if True in geneInfo["partialStop"]:
                     pss = ">"
-                    if geneInfo["partialStart"][i] is False:
-                        ps = ""
-                    if geneInfo["partialStop"][i] is False:
-                        pss = ""
-                    if geneInfo["strand"] == "+":
-                        for num, exon in enumerate(geneInfo["mRNA"][i]):
-                            # single exon, so slightly differnt method
-                            if num == 0 and num == len(geneInfo["mRNA"][i]) - 1:
-                                tbl.write(
-                                    "%s%s\t%s%s\t%s\n"
-                                    % (ps, exon[0], pss, exon[1], geneInfo["type"][i])
-                                )
-                            elif num == 0:
-                                tbl.write(
-                                    "%s%s\t%s\t%s\n" % (ps, exon[0], exon[1], geneInfo["type"][i])
-                                )
-                            # this is last one
-                            elif num == len(geneInfo["mRNA"][i]) - 1:
-                                tbl.write("%s\t%s%s\n" % (exon[0], pss, exon[1]))
-                            else:
-                                tbl.write("%s\t%s\n" % (exon[0], exon[1]))
-                        tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
-                        tbl.write("\t\t\ttranscript_id\tgnl|ncbi|%s_mrna\n" % (protein_id))
-                        if geneInfo["type"][i] == "mRNA":
-                            tbl.write("\t\t\tprotein_id\tgnl|ncbi|%s\n" % (protein_id))
-                            for num, cds in enumerate(geneInfo["CDS"][i]):
-                                # single exon, so slightly differnt method
-                                if num == 0 and num == len(geneInfo["CDS"][i]) - 1:
-                                    tbl.write("%s%s\t%s%s\tCDS\n" % (ps, cds[0], pss, cds[1]))
+                else:
+                    pss = ""
+                # now write gene model
+                if geneInfo["strand"] == "+":
+                    tbl.write(
+                        "%s%i\t%s%i\tgene\n"
+                        % (ps, geneInfo["location"][0], pss, geneInfo["location"][1])
+                    )
+                    if annotations:
+                        if geneInfo["name"]:
+                            tbl.write("\t\t\tgene\t%s\n" % geneInfo["name"])
+                        if geneInfo["gene_synonym"]:
+                            for alias in geneInfo["gene_synonym"]:
+                                tbl.write("\t\t\tgene_synonym\t%s\n" % alias)
+                    tbl.write("\t\t\tlocus_tag\t%s\n" % genes)
+                else:
+                    tbl.write(
+                        "%s%i\t%s%i\tgene\n"
+                        % (ps, geneInfo["location"][1], pss, geneInfo["location"][0])
+                    )
+                    if annotations:
+                        if geneInfo["name"]:
+                            tbl.write("\t\t\tgene\t%s\n" % geneInfo["name"])
+                        if geneInfo["gene_synonym"]:
+                            for alias in geneInfo["gene_synonym"]:
+                                tbl.write("\t\t\tgene_synonym\t%s\n" % alias)
+                    tbl.write("\t\t\tlocus_tag\t%s\n" % genes)
+
+                # now will output the gene models with -T1, -T2, -T3 annotations based on expression values
+                order = []
+                if len(geneInfo["ids"]) > 1:
+                    tpms = []
+                    seen_idxs = set()
+                    for num, tpm in enumerate(geneInfo["note"]):
+                        tpm_vals = []
+                        for item in tpm:
+                            if item.startswith("TPM:"):
+                                tpm_vals.append(float(item.split(":")[-1]))
+                        if tpm_vals:
+                            tpms.append((max(tpm_vals), num))
+                            seen_idxs.add(num)
+                    if tpms:
+                        for x in sorted(tpms, reverse=True):
+                            order.append(x[1])
+                        for num in range(0, len(geneInfo["ids"])):
+                            if num not in seen_idxs:
+                                order.append(num)
+                    else:
+                        order = list(range(0, len(geneInfo["ids"])))
+                else:
+                    order.append(0)
+                for num, i in enumerate(order):  # now write mRNA and CDS features
+                    if external:
+                        protein_id = geneInfo["ids"][i]
+                    else:
+                        protein_id = genes + "-T" + str(num + 1)
+                    if geneInfo["type"][i] in ["mRNA", "ncRNA"]:
+                        ps = "<" if geneInfo["partialStart"][i] is True else ""
+                        pss = ">" if geneInfo["partialStop"][i] is True else ""
+                        if geneInfo["strand"] == "+":
+                            for num, exon in enumerate(geneInfo["mRNA"][i]):
+                                if num == 0 and num == len(geneInfo["mRNA"][i]) - 1:
+                                    tbl.write(
+                                        "%s%s\t%s%s\t%s\n"
+                                        % (ps, exon[0], pss, exon[1], geneInfo["type"][i])
+                                    )
                                 elif num == 0:
-                                    tbl.write("%s%s\t%s\tCDS\n" % (ps, cds[0], cds[1]))
-                                # this is last one
-                                elif num == len(geneInfo["CDS"][i]) - 1:
-                                    tbl.write("%s\t%s%s\n" % (cds[0], pss, cds[1]))
+                                    tbl.write(
+                                        "%s%s\t%s\t%s\n"
+                                        % (ps, exon[0], exon[1], geneInfo["type"][i])
+                                    )
+                                elif num == len(geneInfo["mRNA"][i]) - 1:
+                                    tbl.write("%s\t%s%s\n" % (exon[0], pss, exon[1]))
                                 else:
-                                    tbl.write("%s\t%s\n" % (cds[0], cds[1]))
-                            tbl.write("\t\t\tcodon_start\t%i\n" % geneInfo["codon_start"][i])
-                            if annotations:  # write functional annotation
-                                if geneInfo["EC_number"][i]:
-                                    for EC in geneInfo["EC_number"][i]:
-                                        tbl.write("\t\t\tEC_number\t%s\n" % EC)
-                                if geneInfo["db_xref"][i]:
-                                    for xref in geneInfo["db_xref"][i]:
-                                        tbl.write("\t\t\tdb_xref\t%s\n" % xref)
-                                if geneInfo["go_terms"][i]:
-                                    for go in geneInfo["go_terms"][i]:
-                                        goLine = _goFormat(go)
-                                        if goLine:
-                                            tbl.write("{:}\n".format(goLine))
-                                if geneInfo["note"][i]:
-                                    for item in geneInfo["note"][i]:
-                                        tbl.write("\t\t\tnote\t%s\n" % item)
+                                    tbl.write("%s\t%s\n" % (exon[0], exon[1]))
                             tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
                             tbl.write("\t\t\ttranscript_id\tgnl|ncbi|%s_mrna\n" % (protein_id))
-                            tbl.write("\t\t\tprotein_id\tgnl|ncbi|%s\n" % (protein_id))
-                    else:  # means this is on crick strand
-                        for num, exon in enumerate(geneInfo["mRNA"][i]):
-                            # single exon, so slightly differnt method
-                            if num == 0 and num == len(geneInfo["mRNA"][i]) - 1:
-                                tbl.write(
-                                    "%s%s\t%s%s\t%s\n"
-                                    % (ps, exon[1], pss, exon[0], geneInfo["type"][i])
-                                )
-                            elif num == 0:
-                                tbl.write(
-                                    "%s%s\t%s\t%s\n" % (ps, exon[1], exon[0], geneInfo["type"][i])
-                                )
-                            # this is last one
-                            elif num == len(geneInfo["mRNA"][i]) - 1:
-                                tbl.write("%s\t%s%s\n" % (exon[1], pss, exon[0]))
-                            else:
-                                tbl.write("%s\t%s\n" % (exon[1], exon[0]))
-                        tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
-                        tbl.write("\t\t\ttranscript_id\tgnl|ncbi|%s_mrna\n" % (protein_id))
-                        if geneInfo["type"][i] == "mRNA":
-                            tbl.write("\t\t\tprotein_id\tgnl|ncbi|%s\n" % (protein_id))
-                            for num, cds in enumerate(geneInfo["CDS"][i]):
-                                # single exon, so slightly differnt method
-                                if num == 0 and num == len(geneInfo["CDS"][i]) - 1:
-                                    tbl.write("%s%s\t%s%s\tCDS\n" % (ps, cds[1], pss, cds[0]))
+                            if geneInfo["type"][i] == "mRNA":
+                                tbl.write("\t\t\tprotein_id\tgnl|ncbi|%s\n" % (protein_id))
+                                for num, cds in enumerate(geneInfo["CDS"][i]):
+                                    if num == 0 and num == len(geneInfo["CDS"][i]) - 1:
+                                        tbl.write("%s%s\t%s%s\tCDS\n" % (ps, cds[0], pss, cds[1]))
+                                    elif num == 0:
+                                        tbl.write("%s%s\t%s\tCDS\n" % (ps, cds[0], cds[1]))
+                                    elif num == len(geneInfo["CDS"][i]) - 1:
+                                        tbl.write("%s\t%s%s\n" % (cds[0], pss, cds[1]))
+                                    else:
+                                        tbl.write("%s\t%s\n" % (cds[0], cds[1]))
+                                tbl.write("\t\t\tcodon_start\t%i\n" % geneInfo["codon_start"][i])
+                                if annotations:  # write functional annotation
+                                    if geneInfo["EC_number"][i]:
+                                        for EC in geneInfo["EC_number"][i]:
+                                            tbl.write("\t\t\tEC_number\t%s\n" % EC)
+                                    if geneInfo["db_xref"][i]:
+                                        for xref in geneInfo["db_xref"][i]:
+                                            tbl.write("\t\t\tdb_xref\t%s\n" % xref)
+                                    if geneInfo["go_terms"][i]:
+                                        for go in geneInfo["go_terms"][i]:
+                                            goLine = _goFormat(go)
+                                            if goLine:
+                                                tbl.write("{:}\n".format(goLine))
+                                    if geneInfo["note"][i]:
+                                        for item in geneInfo["note"][i]:
+                                            tbl.write("\t\t\tnote\t%s\n" % item)
+                                tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
+                                tbl.write("\t\t\ttranscript_id\tgnl|ncbi|%s_mrna\n" % (protein_id))
+                                tbl.write("\t\t\tprotein_id\tgnl|ncbi|%s\n" % (protein_id))
+                        else:  # means this is on crick strand
+                            for num, exon in enumerate(geneInfo["mRNA"][i]):
+                                if num == 0 and num == len(geneInfo["mRNA"][i]) - 1:
+                                    tbl.write(
+                                        "%s%s\t%s%s\t%s\n"
+                                        % (ps, exon[1], pss, exon[0], geneInfo["type"][i])
+                                    )
                                 elif num == 0:
-                                    tbl.write("%s%s\t%s\tCDS\n" % (ps, cds[1], cds[0]))
-                                # this is last one
-                                elif num == (len(geneInfo["CDS"][i]) - 1):
-                                    tbl.write("%s\t%s%s\n" % (cds[1], pss, cds[0]))
+                                    tbl.write(
+                                        "%s%s\t%s\t%s\n"
+                                        % (ps, exon[1], exon[0], geneInfo["type"][i])
+                                    )
+                                elif num == len(geneInfo["mRNA"][i]) - 1:
+                                    tbl.write("%s\t%s%s\n" % (exon[1], pss, exon[0]))
                                 else:
-                                    tbl.write("%s\t%s\n" % (cds[1], cds[0]))
-                            tbl.write("\t\t\tcodon_start\t%i\n" % geneInfo["codon_start"][i])
-                            if annotations:  # write functional annotation
-                                if geneInfo["EC_number"][i]:
-                                    for EC in geneInfo["EC_number"][i]:
-                                        tbl.write("\t\t\tEC_number\t%s\n" % EC)
-                                if geneInfo["db_xref"][i]:
-                                    for xref in geneInfo["db_xref"][i]:
-                                        tbl.write("\t\t\tdb_xref\t%s\n" % xref)
-                                if geneInfo["go_terms"][i]:
-                                    for go in geneInfo["go_terms"][i]:
-                                        goLine = _goFormat(go)
-                                        if goLine:
-                                            tbl.write("{:}\n".format(goLine))
-                                if geneInfo["note"][i]:
-                                    for item in geneInfo["note"][i]:
-                                        tbl.write("\t\t\tnote\t%s\n" % item)
+                                    tbl.write("%s\t%s\n" % (exon[1], exon[0]))
                             tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
                             tbl.write("\t\t\ttranscript_id\tgnl|ncbi|%s_mrna\n" % (protein_id))
-                            tbl.write("\t\t\tprotein_id\tgnl|ncbi|%s\n" % (protein_id))
-                elif geneInfo["type"][i] == "tRNA":
-                    if geneInfo["strand"] == "+":
-                        for num, exon in enumerate(geneInfo["mRNA"][i]):
-                            if num == 0:
-                                tbl.write("%s\t%s\t%s\n" % (exon[0], exon[1], geneInfo["type"][i]))
-                            else:
-                                tbl.write("%s\t%s\n" % (exon[0], exon[1]))
-                        tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
-                        if geneInfo["product"] == "tRNA-Xxx":
-                            tbl.write("\t\t\tpseudo\n")
-                    else:
-                        for num, exon in enumerate(geneInfo["mRNA"][i]):
-                            if num == 0:
-                                tbl.write("%s\t%s\t%s\n" % (exon[1], exon[0], geneInfo["type"][i]))
-                            else:
-                                tbl.write("%s\t%s\n" % (exon[1], exon[0]))
-                        tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
-                        if geneInfo["product"] == "tRNA-Xxx":
-                            tbl.write("\t\t\tpseudo\n")
-                elif geneInfo["type"][i] in ["rRNA"]:
-                    if geneInfo["strand"] == "+":
-                        tbl.write(
-                            "%s\t%s\t%s\n"
-                            % (
-                                geneInfo["location"][0],
-                                geneInfo["location"][1],
-                                geneInfo["type"][i],
+                            if geneInfo["type"][i] == "mRNA":
+                                tbl.write("\t\t\tprotein_id\tgnl|ncbi|%s\n" % (protein_id))
+                                for num, cds in enumerate(geneInfo["CDS"][i]):
+                                    if num == 0 and num == len(geneInfo["CDS"][i]) - 1:
+                                        tbl.write("%s%s\t%s%s\tCDS\n" % (ps, cds[1], pss, cds[0]))
+                                    elif num == 0:
+                                        tbl.write("%s%s\t%s\tCDS\n" % (ps, cds[1], cds[0]))
+                                    elif num == (len(geneInfo["CDS"][i]) - 1):
+                                        tbl.write("%s\t%s%s\n" % (cds[1], pss, cds[0]))
+                                    else:
+                                        tbl.write("%s\t%s\n" % (cds[1], cds[0]))
+                                tbl.write("\t\t\tcodon_start\t%i\n" % geneInfo["codon_start"][i])
+                                if annotations:  # write functional annotation
+                                    if geneInfo["EC_number"][i]:
+                                        for EC in geneInfo["EC_number"][i]:
+                                            tbl.write("\t\t\tEC_number\t%s\n" % EC)
+                                    if geneInfo["db_xref"][i]:
+                                        for xref in geneInfo["db_xref"][i]:
+                                            tbl.write("\t\t\tdb_xref\t%s\n" % xref)
+                                    if geneInfo["go_terms"][i]:
+                                        for go in geneInfo["go_terms"][i]:
+                                            goLine = _goFormat(go)
+                                            if goLine:
+                                                tbl.write("{:}\n".format(goLine))
+                                    if geneInfo["note"][i]:
+                                        for item in geneInfo["note"][i]:
+                                            tbl.write("\t\t\tnote\t%s\n" % item)
+                                tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
+                                tbl.write("\t\t\ttranscript_id\tgnl|ncbi|%s_mrna\n" % (protein_id))
+                                tbl.write("\t\t\tprotein_id\tgnl|ncbi|%s\n" % (protein_id))
+                    elif geneInfo["type"][i] == "tRNA":
+                        if geneInfo["strand"] == "+":
+                            for num, exon in enumerate(geneInfo["mRNA"][i]):
+                                if num == 0:
+                                    tbl.write(
+                                        "%s\t%s\t%s\n" % (exon[0], exon[1], geneInfo["type"][i])
+                                    )
+                                else:
+                                    tbl.write("%s\t%s\n" % (exon[0], exon[1]))
+                            tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
+                            if geneInfo["product"][i] == "tRNA-Xxx":
+                                tbl.write("\t\t\tpseudo\n")
+                        else:
+                            for num, exon in enumerate(geneInfo["mRNA"][i]):
+                                if num == 0:
+                                    tbl.write(
+                                        "%s\t%s\t%s\n" % (exon[1], exon[0], geneInfo["type"][i])
+                                    )
+                                else:
+                                    tbl.write("%s\t%s\n" % (exon[1], exon[0]))
+                            tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
+                            if geneInfo["product"][i] == "tRNA-Xxx":
+                                tbl.write("\t\t\tpseudo\n")
+                    elif geneInfo["type"][i] in ["rRNA"]:
+                        if geneInfo["strand"] == "+":
+                            tbl.write(
+                                "%s\t%s\t%s\n"
+                                % (
+                                    geneInfo["location"][0],
+                                    geneInfo["location"][1],
+                                    geneInfo["type"][i],
+                                )
                             )
-                        )
-                        tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
-                    else:
-                        tbl.write(
-                            "%s\t%s\t%s\n"
-                            % (
-                                geneInfo["location"][1],
-                                geneInfo["location"][0],
-                                geneInfo["type"][i],
+                            tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
+                        else:
+                            tbl.write(
+                                "%s\t%s\t%s\n"
+                                % (
+                                    geneInfo["location"][1],
+                                    geneInfo["location"][0],
+                                    geneInfo["type"][i],
+                                )
                             )
-                        )
-                        tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
-    if output:
-        tbl.close()
+                            tbl.write("\t\t\tproduct\t%s\n" % geneInfo["product"][i])
+    finally:
+        if output:
+            tbl.close()
     return errors, duplicates, pseudo, nocds
 
 
 def fetch_coords(v, i=0, feature="gene"):
+    is_minus = v["strand"] == "-"
+
+    def _build_location(intervals, part_start, part_stop):
+        left_partial = part_stop if is_minus else part_start
+        right_partial = part_start if is_minus else part_stop
+        sorted_intervals = sorted(intervals, key=lambda tup: tup[0])
+        if len(sorted_intervals) > 1:
+            last_idx = len(sorted_intervals) - 1
+            ranges = [
+                gb_io.Range(
+                    x[0] - 1,
+                    x[1],
+                    before=(left_partial if idx == 0 else False),
+                    after=(right_partial if idx == last_idx else False),
+                )
+                for idx, x in enumerate(sorted_intervals)
+            ]
+            coords = gb_io.Join(ranges)
+        else:
+            coords = gb_io.Range(
+                sorted_intervals[0][0] - 1,
+                sorted_intervals[0][1],
+                before=left_partial,
+                after=right_partial,
+            )
+        return gb_io.Complement(coords) if is_minus else coords
+
     if feature == "gene":
-        coords = gb_io.Range(
-            v["location"][0] - 1,
-            v["location"][1],
-            before=any(v["partialStart"]),
-            after=any(v["partialStop"]),
-        )
-        if v["strand"] == "-":
-            return gb_io.Complement(coords)
-        else:
-            return coords
-    else:
-        if v["partialStart"][i] is True:
-            partStart = True
-        else:
-            partStart = False
-        if v["partialStop"][i] is True:
-            partStop = True
-        else:
-            partStop = False
-        if feature == "CDS":
-            if len(v["CDS"][i]) > 1:
-                coords = gb_io.Join(
-                    [
-                        gb_io.Range(x[0] - 1, x[1], before=partStart, after=partStop)
-                        for x in sorted(v["CDS"][i])
-                    ]
-                )
-            else:
-                coords = gb_io.Range(
-                    v["CDS"][i][0][0] - 1,
-                    v["CDS"][i][0][1],
-                    before=partStart,
-                    after=partStop,
-                )
-            if v["strand"] == "-":
-                return gb_io.Complement(coords)
-            else:
-                return coords
-        else:
-            if len(v["mRNA"][i]) > 1:
-                coords = gb_io.Join(
-                    [
-                        gb_io.Range(x[0] - 1, x[1], before=partStart, after=partStop)
-                        for x in sorted(v["mRNA"][i])
-                    ]
-                )
-            else:
-                coords = gb_io.Range(
-                    v["mRNA"][i][0][0] - 1,
-                    v["mRNA"][i][0][1],
-                    before=partStart,
-                    after=partStop,
-                )
-            if v["strand"] == "-":
-                return gb_io.Complement(coords)
-            else:
-                return coords
+        part_start = any(v["partialStart"])
+        part_stop = any(v["partialStop"])
+        return _build_location([v["location"]], part_start, part_stop)
+
+    part_start = v["partialStart"][i] is True
+    part_stop = v["partialStop"][i] is True
+    if feature == "CDS":
+        return _build_location(v["CDS"][i], part_start, part_stop)
+    return _build_location(v["mRNA"][i], part_start, part_stop)
 
 
-def reformatGO(term, goDict={}):
+def reformatGO(term, goDict=None):
     # GO_function: GO:0005515 - protein binding [Evidence IEA]
     # GO_component: GO:0005634 - nucleus [Evidence IEA]
     # GO_process: GO:0006355 - regulation of transcription, DNA-templated [Evidence IEA]
-    if term in goDict:
-        if goDict[term]["namespace"] == "biological_process":
-            base = "GO__process"
-        elif goDict[term]["namespace"] == "molecular_function":
-            base = "GO_function"
-        elif goDict[term]["namespace"] == "cellular_component":
-            base = "GO_component"
-        reformatted = f"{base}: {term} - {goDict[term]['name']} [Evidence IEA]"
-        return reformatted
+    if not goDict or term not in goDict:
+        return None
+    ns = goDict[term].get("namespace")
+    if ns == "biological_process":
+        base = "GO_process"
+    elif ns == "molecular_function":
+        base = "GO_function"
+    elif ns == "cellular_component":
+        base = "GO_component"
     else:
         return None
+    return f"{base}: {term} - {goDict[term]['name']} [Evidence IEA]"
 
 
 def dict2gbff(annots, seqs, outfile, organism=None, circular=False, lowercase=False):
@@ -803,7 +810,7 @@ def dict2gbff(annots, seqs, outfile, organism=None, circular=False, lowercase=Fa
                 fetch_coords(v, i=i, feature=v["type"][i]),
                 qualifiers=[
                     gb_io.Qualifier("locus_tag", value=k),
-                    gb_io.Qualifier("transcipt_id", value=v["ids"][i]),
+                    gb_io.Qualifier("transcript_id", value=v["ids"][i]),
                 ],
             )
             if v["name"] is not None:
@@ -958,7 +965,7 @@ Seqdesc ::= pub {
           postal-code "94306"
         }
       },
-      title “Genbank file created with GFFtk”
+      title "Genbank file created with GFFtk"
     }
   }
 }
@@ -1004,7 +1011,12 @@ def table2asn(
                 outfile.write(line)
     else:
         shutil.copyfile(genome, g)
-    shutil.copyfile(tbl, t)
+    if check_file_type(tbl) == "gzipped binary":
+        with gzip.open(tbl, "rt") as infile, open(t, "w") as outfile:
+            for line in infile:
+                outfile.write(line)
+    else:
+        shutil.copyfile(tbl, t)
     if not sbt:
         sbt_writer(s)
     else:
@@ -1027,13 +1039,15 @@ def table2asn(
     ]
     if table == 1:
         cmd.append("-euk")
-    modifiers = None
-    if organism and strain:
-        modifiers = f"[organism={organism}] [strain={strain}] [gcode={table}]"
-    elif organism:
-        modifiers = f"[organism={organism}] [gcode={table}]"
-    if modifiers:
-        cmd += ["-j", modifiers]
+    mod_parts = []
+    if organism:
+        mod_parts.append(f"[organism={organism}]")
+    if strain:
+        mod_parts.append(f"[strain={strain}]")
+    if table is not None:
+        mod_parts.append(f"[gcode={table}]")
+    if mod_parts:
+        cmd += ["-j", " ".join(mod_parts)]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     stdout, stderr = p.communicate()
     if os.path.isfile(gb):

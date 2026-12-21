@@ -183,36 +183,39 @@ codon_table = {
 }
 
 
+_REVCOMP_MAP = {
+    "A": "T",
+    "C": "G",
+    "G": "C",
+    "T": "A",
+    "U": "A",
+    "M": "K",
+    "R": "Y",
+    "W": "W",
+    "S": "S",
+    "Y": "R",
+    "K": "M",
+    "V": "B",
+    "H": "D",
+    "D": "H",
+    "B": "V",
+    "X": "X",
+    "N": "N",
+}
+_REVCOMP_TABLE = {i: "N" for i in range(128)}
+for _src, _dst in _REVCOMP_MAP.items():
+    _REVCOMP_TABLE[ord(_src)] = _dst
+    _REVCOMP_TABLE[ord(_src.lower())] = _dst
+
+
 def RevComp(s):
-    rev_comp_lib = {
-        "A": "T",
-        "C": "G",
-        "G": "C",
-        "T": "A",
-        "U": "A",
-        "M": "K",
-        "R": "Y",
-        "W": "W",
-        "S": "S",
-        "Y": "R",
-        "K": "M",
-        "V": "B",
-        "H": "D",
-        "D": "H",
-        "B": "V",
-        "X": "X",
-        "N": "N",
-    }
-    cseq = ""
-    n = len(s)
-    s = s.upper()
-    for i in range(0, n):
-        c = s[n - i - 1]
-        try:
-            cseq += rev_comp_lib[c]
-        except KeyError:  # meaning not actually a proper code
-            cseq += "N"
-    return cseq
+    if not s:
+        return ""
+    return (
+        s.translate(_REVCOMP_TABLE)[::-1]
+        if s.isascii()
+        else "".join(_REVCOMP_MAP.get(ch, "N") for ch in s.upper()[::-1])
+    )
 
 
 def translate(dna, strand, phase, table=1):
@@ -239,36 +242,29 @@ def translate(dna, strand, phase, table=1):
         string of translated amino acid sequence
 
     """
-
-    def _split(str, num):
-        return [str[start : start + num] for start in range(0, len(str), num)]
-
     if strand == "-" or strand == -1:
         seq = RevComp(dna)
     else:
-        seq = dna
-    seq = seq[phase:]
-    # map seq to proteins
+        seq = dna.upper().replace("U", "T")
+    if phase:
+        seq = seq[phase:]
+
+    tbl_entry = codon_table[table]
+    start_codons = tbl_entry["start"]
+    trans_map = tbl_entry["table"]
+    n_usable = len(seq) - 2
+    if n_usable <= 0:
+        return ""
+
     protSeq = []
-    for c, i in enumerate(_split(seq, 3)):
-        if len(i) == 3:
-            iSeq = i.upper()
-            if c == 0:  # first codon
-                if iSeq in codon_table[table]["start"]:
-                    aa = "M"
-                    protSeq.append(aa)
-                else:
-                    if iSeq in codon_table[table]["table"]:
-                        aa = codon_table[table]["table"][iSeq]
-                        protSeq.append(aa)
-                    else:
-                        protSeq.append("X")
-            else:
-                if iSeq in codon_table[table]["table"]:
-                    aa = codon_table[table]["table"][iSeq]
-                    protSeq.append(aa)
-                else:
-                    protSeq.append("X")
+    # Only treat codon 0 as an initiation codon when phase == 0
+    first_codon = seq[0:3]
+    if phase == 0 and first_codon in start_codons:
+        protSeq.append("M")
+    else:
+        protSeq.append(trans_map.get(first_codon, "X"))
+    for idx in range(3, n_usable, 3):
+        protSeq.append(trans_map.get(seq[idx : idx + 3], "X"))
     return "".join(protSeq)
 
 
@@ -277,7 +273,7 @@ def fastaparser(handle):
     for line in handle:
         if isinstance(line, bytes):
             line = line.decode()
-        if line[0] == ">":
+        if line.startswith(">"):
             title = line[1:].rstrip()
             break
     else:
@@ -287,7 +283,7 @@ def fastaparser(handle):
     for line in handle:
         if isinstance(line, bytes):
             line = line.decode()
-        if line[0] == ">":
+        if line.startswith(">"):
             yield title, "".join(lines).replace(" ", "").replace("\r", "")
             lines = []
             title = line[1:].rstrip()
@@ -316,19 +312,23 @@ def fasta2dict(fasta, full_header=False):
 
     """
     seqs = OrderedDict()
-    if isinstance(fasta, (io.BytesIO, io.StringIO)):
+    is_stream = isinstance(fasta, (io.BytesIO, io.StringIO))
+    if is_stream:
         fasta.seek(0)
         infile = fasta
     else:
         infile = zopen(fasta)
-    for title, seq in fastaparser(infile):
-        if full_header:
-            title = title
-        else:
-            title = title.split()[0]
-        seqs[title] = seq
-    if not isinstance(fasta, (io.BytesIO, io.StringIO)):
-        infile.close()
+    try:
+        for title, seq in fastaparser(infile):
+            if not full_header:
+                parts = title.split()
+                if not parts:
+                    continue
+                title = parts[0]
+            seqs[title] = seq
+    finally:
+        if not is_stream:
+            infile.close()
     return seqs
 
 
@@ -350,21 +350,28 @@ def fasta2headers(fasta, full_header=False):
         returns set() of header names
 
     """
-    # generate a set of the contig/scaffold names
     headers = set()
-    if isinstance(fasta, (io.BytesIO, io.StringIO)):
+    is_stream = isinstance(fasta, (io.BytesIO, io.StringIO))
+    if is_stream:
         fasta.seek(0)
         infile = fasta
     else:
         infile = zopen(fasta)
-    for title, seq in fastaparser(infile):
-        if full_header:
-            title = title
-        else:
-            title = title.split()[0]
-        headers.add(title)
-    if not isinstance(fasta, (io.BytesIO, io.StringIO)):
-        infile.close()
+    try:
+        for line in infile:
+            if isinstance(line, bytes):
+                line = line.decode()
+            if line.startswith(">"):
+                title = line[1:].rstrip()
+                if not full_header:
+                    parts = title.split()
+                    if not parts:
+                        continue
+                    title = parts[0]
+                headers.add(title)
+    finally:
+        if not is_stream:
+            infile.close()
     return headers
 
 
@@ -388,19 +395,35 @@ def fasta2lengths(fasta, full_header=False):
 
     """
     seqs = {}
-    if isinstance(fasta, io.BytesIO):
+    is_stream = isinstance(fasta, (io.BytesIO, io.StringIO))
+    if is_stream:
         fasta.seek(0)
         infile = fasta
     else:
         infile = zopen(fasta)
-    for title, seq in fastaparser(infile):
-        if full_header:
-            title = title
-        else:
-            title = title.split()[0]
-        seqs[title] = len(seq)
-    if not isinstance(fasta, io.BytesIO):
-        infile.close()
+    try:
+        title = None
+        length = 0
+        for line in infile:
+            if isinstance(line, bytes):
+                line = line.decode()
+            if line.startswith(">"):
+                if title is not None:
+                    seqs[title] = length
+                raw_title = line[1:].rstrip()
+                if full_header:
+                    title = raw_title
+                else:
+                    parts = raw_title.split()
+                    title = parts[0] if parts else None
+                length = 0
+            elif title is not None:
+                length += len(line.rstrip().replace(" ", "").replace("\r", ""))
+        if title is not None:
+            seqs[title] = length
+    finally:
+        if not is_stream:
+            infile.close()
     return seqs
 
 

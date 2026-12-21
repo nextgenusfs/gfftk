@@ -1,3 +1,4 @@
+import re
 import sys
 
 from .fasta import RevComp
@@ -31,12 +32,19 @@ scaffold_82	funannotate	exon	8939	9315	.	-	.	ID=OPO1_006778-T1.exon8;Parent=OPO1
 """
 
 
-def paf2dict(paf, fasta, annotation={}, min_mapq=2):
+def paf2dict(paf, fasta, annotation=None, min_mapq=2):
     # minimap2 paf output needs to be run with --cs flag
+    if annotation is None:
+        annotation = {}
+    parsed = {}
     with zopen(paf) as infile:
         for line in infile:
+            if not line.strip() or line.startswith("#"):
+                continue
             line = line.rstrip()
             cols = line.split("\t")
+            if len(cols) < 12:
+                continue
             qname, qlen, qstart, qend, strand, tname, tlen, tstart, tend, matches, alen, mapq = (
                 cols[:12]
             )
@@ -55,9 +63,10 @@ def paf2dict(paf, fasta, annotation={}, min_mapq=2):
                 )
                 return {}
             ref_coords, query_coords, properSplice = cs2coords(
-                int(tstart), qstart, int(qlen), strand, cs
+                int(tstart), int(qstart), int(qlen), strand, cs
             )
-            annotation[qname] = (ref_coords, query_coords, properSplice, cs)
+            parsed[qname] = (ref_coords, query_coords, properSplice, cs)
+    annotation.update(parsed)
     return annotation
 
 
@@ -68,8 +77,8 @@ def cs2coords(
     strand,
     cs,
     offset=1,
-    splice_donor=["gt", "at"],
-    splice_acceptor=["ag", "ac"],
+    splice_donor=("gt", "at"),
+    splice_acceptor=("ag", "ac"),
 ):
     """
     # From minimap2 manual this is the cs flag definitions
@@ -81,56 +90,59 @@ def cs2coords(
     -	[acgtn]+	Deletion from the reference
     ~	[acgtn]{2}[0-9]+[acgtn]{2}	Intron length and splice signal
     """
-    cs = cs.replace("cs:Z:", "")
-    ProperSplice = True
-    exons = [int(start)]
-    position = int(start)
-    query = [int(qstart)]
-    querypos = 0
-    num_exons = 1
-    gaps = 0
-    indels = []
     if strand == "+":
-        sp_donor = splice_donor
-        sp_acceptor = splice_acceptor
+        canonical_pairs = set(zip(splice_donor, splice_acceptor))
         sort_orientation = False
     elif strand == "-":
-        # rev comp and swap donor/acceptor
-        sp_donor = [RevComp(x).lower() for x in splice_acceptor]
-        sp_acceptor = [RevComp(x).lower() for x in splice_donor]
+        # rev comp and swap donor/acceptor for minus-strand genomic orientation
+        canonical_pairs = {
+            (RevComp(acc).lower(), RevComp(don).lower())
+            for don, acc in zip(splice_donor, splice_acceptor)
+        }
         sort_orientation = True
-    for s, value in cs2tuples(cs):
-        if s == ":":
-            position += int(value)
-            querypos += int(value)
-            indels.append(0)
-        elif s == "-":
-            gaps += 1
+    else:
+        raise ValueError(f"Invalid strand '{strand}': expected '+' or '-'")
+
+    cs = cs.replace("cs:Z:", "")
+    ProperSplice = True
+    position = int(start)
+    querypos = int(qstart)
+    exons = [position]
+    query = [querypos]
+
+    for op, value in cs2tuples(cs):
+        if op == ":":
+            n = int(value)
+            position += n
+            querypos += n
+        elif op == "=":
+            n = len(value)
+            position += n
+            querypos += n
+        elif op == "*":
+            position += 1
+            querypos += 1
+        elif op == "-":
+            # Deletion from reference: advances reference only
             position += len(value)
+        elif op == "+":
+            # Insertion to reference (query-only): advances query only
             querypos += len(value)
-            indels.append(-len(value))
-        elif s == "+":
-            gaps += 1
-            position += len(value)
-            querypos += len(value)
-            indels.append(len(value))
-        elif s == "~":
-            if value.startswith(tuple(sp_donor)) and value.endswith(tuple(sp_acceptor)):
-                ProperSplice = True
-            else:
+        elif op == "~":
+            donor = value[:2].lower()
+            acceptor = value[-2:].lower()
+            if (donor, acceptor) not in canonical_pairs:
                 ProperSplice = False
-            num_exons += 1
-            exons.append(position + indels[-1])
+            intronLen = int(value[2:-2])
+            exons.append(position)
             query.append(querypos)
             query.append(querypos + 1)
-            intronLen = int(value[2:-2])
             position += intronLen
             exons.append(position)
-            indels.append(0)
-    # add last Position
+
     exons.append(position)
-    query.append(int(length))
-    # convert exon list into list of exon tuples
+    query.append(querypos)
+
     exontmp = list(zip(exons[0::2], exons[1::2]))
     queryList = list(zip(query[0::2], query[1::2]))
     exonList = []
@@ -139,24 +151,15 @@ def cs2coords(
     return exonList, queryList, ProperSplice
 
 
-def cs2tuples(cs, separators=[":", "*", "+", "-", "~"]):
-    # separators is an array of strings that are being used to split the the string.
-    tmpList = []
-    i = 0
-    while i < len(cs):
-        theSeparator = ""
-        for current in separators:
-            if current == cs[i : i + len(current)]:
-                theSeparator = current
-        if theSeparator != "":
-            tmpList += [theSeparator]
-            i = i + len(theSeparator)
-        else:
-            if tmpList == []:
-                tmpList = [""]
-            if tmpList[-1] in separators:
-                tmpList += [""]
-            tmpList[-1] += cs[i]
-            i += 1
-    tupList = list(zip(tmpList[::2], tmpList[1::2]))
-    return tupList
+_DEFAULT_CS_SEPARATORS = (":", "=", "*", "+", "-", "~")
+_DEFAULT_CS_RE = re.compile(r"([:=*+\-~])([^:=*+\-~]+)")
+
+
+def cs2tuples(cs, separators=None):
+    if not cs:
+        return []
+    if separators is None or tuple(separators) == _DEFAULT_CS_SEPARATORS:
+        return _DEFAULT_CS_RE.findall(cs)
+    escaped = "".join(re.escape(s) for s in separators)
+    pattern = re.compile(rf"([{escaped}])([^{escaped}]+)")
+    return pattern.findall(cs)

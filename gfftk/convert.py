@@ -30,10 +30,10 @@ def convert(args):
     if not args.output_format:  # guess again
         if args.out and args.out.endswith((".tbl", ".tbl.gz")):
             args.output_format = "tbl"
-        elif args.out and args.out.endswith((".gff", ".gff3", ".gff.gz", ".gff3.gz")):
-            args.output_format = "gff3"
         elif args.out and args.out.endswith((".combined.gff", ".combined.gff3")):
             args.output_format = "combined"
+        elif args.out and args.out.endswith((".gff", ".gff3", ".gff.gz", ".gff3.gz")):
+            args.output_format = "gff3"
         elif args.out and args.out.endswith((".gtf")):
             args.output_format = "gtf"
         elif args.out and args.out.endswith((".gbk", ".gb", ".gbf", ".gbff", ".gbk")):
@@ -64,7 +64,7 @@ def convert(args):
                 args.input,
                 args.fasta,
                 output=args.out,
-                table=1,
+                table=args.table,
                 grep=args.grep,
                 grepv=args.grepv,
             )
@@ -92,6 +92,7 @@ def convert(args):
                 args.input,
                 args.fasta,
                 output=args.out,
+                table=args.table,
                 grep=args.grep,
                 grepv=args.grepv,
             )
@@ -100,6 +101,7 @@ def convert(args):
                 args.input,
                 args.fasta,
                 output=args.out,
+                table=args.table,
                 grep=args.grep,
                 grepv=args.grepv,
             )
@@ -108,6 +110,7 @@ def convert(args):
                 args.input,
                 args.fasta,
                 output=args.out,
+                table=args.table,
                 organism=args.organism,
                 strain=args.strain,
                 grep=args.grep,
@@ -171,6 +174,8 @@ def convert(args):
                 args.input,
                 args.fasta,
                 output=args.out,
+                table=args.table,
+                debug=args.debug,
                 grep=args.grep,
                 grepv=args.grepv,
             )
@@ -179,6 +184,8 @@ def convert(args):
                 args.input,
                 args.fasta,
                 output=args.out,
+                table=args.table,
+                debug=args.debug,
                 grep=args.grep,
                 grepv=args.grepv,
             )
@@ -187,6 +194,8 @@ def convert(args):
                 args.input,
                 args.fasta,
                 output=args.out,
+                table=args.table,
+                debug=args.debug,
                 organism=args.organism,
                 strain=args.strain,
                 grep=args.grep,
@@ -229,6 +238,8 @@ def convert(args):
                 args.input,
                 args.fasta,
                 output=args.out,
+                table=args.table,
+                debug=args.debug,
                 grep=args.grep,
                 grepv=args.grepv,
             )
@@ -237,6 +248,8 @@ def convert(args):
                 args.input,
                 args.fasta,
                 output=args.out,
+                table=args.table,
+                debug=args.debug,
                 grep=args.grep,
                 grepv=args.grepv,
             )
@@ -245,6 +258,8 @@ def convert(args):
                 args.input,
                 args.fasta,
                 output=args.out,
+                table=args.table,
+                debug=args.debug,
                 organism=args.organism,
                 strain=args.strain,
                 grep=args.grep,
@@ -260,26 +275,29 @@ def _dict2proteins(input, output=False, strip_stop=False):
         protout = zopen(output, "w")
     else:
         protout = sys.stdout
-    for k, v in natsorted(list(input.items())):
-        if "pseudo" in v:
-            if v["pseudo"]:
+    try:
+        for k, v in natsorted(list(input.items())):
+            if "pseudo" in v and v["pseudo"]:
                 continue
-        for i in range(0, len(v["ids"])):
-            if v["type"][i] == "mRNA" and not v["CDS"][i]:
-                continue
-            if v["type"][i] == "mRNA" and not len(v["ids"]) == len(v["mRNA"]) == len(v["CDS"]):
-                continue
-            if v["type"][i] == "mRNA":
-                try:
-                    Prot = v["protein"][i]
-                except IndexError:
-                    print(k, v)
-                    raise SystemExit(1)
-                if strip_stop:
-                    Prot = Prot.rstrip("*")
-                protout.write(">{:} {:}\n{:}\n".format(v["ids"][i], k, softwrap(Prot)))
-    if output:
-        protout.close()
+            for i in range(0, len(v["ids"])):
+                if v["type"][i] == "mRNA" and not v["CDS"][i]:
+                    continue
+                if v["type"][i] == "mRNA" and not len(v["ids"]) == len(v["mRNA"]) == len(v["CDS"]):
+                    continue
+                if v["type"][i] == "mRNA":
+                    try:
+                        Prot = v["protein"][i]
+                    except IndexError:
+                        print(k, v)
+                        raise SystemExit(1)
+                    if not Prot:
+                        continue
+                    if strip_stop:
+                        Prot = Prot.rstrip("*")
+                    protout.write(">{:} {:}\n{:}\n".format(v["ids"][i], k, softwrap(Prot)))
+    finally:
+        if output:
+            protout.close()
 
 
 def _dict2transcripts(input, output=False):
@@ -290,18 +308,22 @@ def _dict2transcripts(input, output=False):
         tranout = zopen(output, "w")
     else:
         tranout = sys.stdout
-    # write transcripts
-    for k, v in natsorted(list(input.items())):
-        for i, x in enumerate(v["ids"]):
-            try:
-                Transcript = str(v["transcript"][i])
+    try:
+        for k, v in natsorted(list(input.items())):
+            for i, x in enumerate(v["ids"]):
+                try:
+                    raw = v["transcript"][i]
+                except IndexError:
+                    continue
+                if not raw:
+                    continue
+                Transcript = str(raw)
                 if v["strand"] == "-":
                     Transcript = RevComp(Transcript)
                 tranout.write(">{:} {:}\n{:}\n".format(x, k, softwrap(Transcript)))
-            except IndexError:
-                pass
-    if output:
-        tranout.close()
+    finally:
+        if output:
+            tranout.close()
 
 
 def _dict2cdstranscripts(input, output=False):
@@ -312,18 +334,22 @@ def _dict2cdstranscripts(input, output=False):
         tranout = zopen(output, "w")
     else:
         tranout = sys.stdout
-    # write transcripts
-    for k, v in natsorted(list(input.items())):
-        for i, x in enumerate(v["ids"]):
-            try:
-                Transcript = str(v["cds_transcript"][i])
+    try:
+        for k, v in natsorted(list(input.items())):
+            for i, x in enumerate(v["ids"]):
+                try:
+                    raw = v["cds_transcript"][i]
+                except IndexError:
+                    continue
+                if not raw:
+                    continue
+                Transcript = str(raw)
                 if v["strand"] == "-":
                     Transcript = RevComp(Transcript)
                 tranout.write(">{:} {:}\n{:}\n".format(x, k, softwrap(Transcript)))
-            except IndexError:
-                pass
-    if output:
-        tranout.close()
+    finally:
+        if output:
+            tranout.close()
 
 
 def tbl2gff3(tbl, fasta, output=False, table=1, grep=[], grepv=[]):
@@ -450,8 +476,11 @@ def tbl2proteins(tbl, fasta, output=False, table=1, strip_stop=False, grep=[], g
         translated amino acids (proteins) in FASTA format
 
     """
+    from .utils import filter_annotations
+
     # load annotation
     Genes, parse_errors = tbl2dict(tbl, fasta, table=table)
+    Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
     # write to protein fasta
     _dict2proteins(Genes, output=output, strip_stop=strip_stop)
 
@@ -480,8 +509,11 @@ def gff2proteins(
         translated amino acids (proteins) in FASTA format
 
     """
+    from .utils import filter_annotations
+
     # load gff into dictionary
     Genes = gff2dict(gff, fasta, table=table, debug=debug)
+    Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
     # write to protein fasta
     _dict2proteins(Genes, output=output, strip_stop=strip_stop)
 
@@ -572,9 +604,12 @@ def tbl2transcripts(tbl, fasta, output=False, table=1, grep=[], grepv=[]):
         translated amino acids (proteins) in FASTA format
 
     """
+    from .utils import filter_annotations
+
     # load annotation
     Genes, parse_errors = tbl2dict(tbl, fasta, table=table)
-    # write to protein fasta
+    Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
+    # write to transcript fasta
     _dict2transcripts(Genes, output=output)
 
 
@@ -596,9 +631,12 @@ def tbl2cdstranscripts(tbl, fasta, output=False, table=1, grep=[], grepv=[]):
         translated amino acids (proteins) in FASTA format
 
     """
+    from .utils import filter_annotations
+
     # load annotation
     Genes, parse_errors = tbl2dict(tbl, fasta, table=table)
-    # write to protein fasta
+    Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
+    # write to CDS transcript fasta
     _dict2cdstranscripts(Genes, output=output)
 
 
@@ -670,6 +708,16 @@ def gff2gtf(gff, fasta, output=False, table=1, debug=False, grep=[], grepv=[]):
     dict2gtf(Genes, output=output)
 
 
+def _resolve_fasta_lengths(gff, fasta):
+    if fasta is None or fasta is False:
+        from .gff import is_combined_gff_fasta, split_combined_gff_fasta
+
+        if is_combined_gff_fasta(gff):
+            _, fasta_content = split_combined_gff_fasta(gff)
+            return fasta2lengths(fasta_content)
+    return fasta2lengths(fasta)
+
+
 def gff2gbff(
     gff,
     fasta,
@@ -699,49 +747,65 @@ def gff2gbff(
         annotation file in GenBank format
 
     """
-    # write to tbl format
-    tmpTbl = f"{uuid.uuid4()}.tbl"
+    from .utils import filter_annotations
+
+    os.makedirs(tmpdir, exist_ok=True)
+    tmpTbl = os.path.join(tmpdir, f"{uuid.uuid4()}.tbl")
+    tmpFasta = None
 
     def _sortDict(d):
         return (d[1]["location"][0], d[1]["location"][1])
 
-    # load gff into dictionary
-    Genes = gff2dict(gff, fasta, table=table, debug=debug)
-    # now sort the dictionary
-    sGenes = sorted(iter(Genes.items()), key=_sortDict)
-    sortedGenes = OrderedDict(sGenes)
-    scaff2genes = {}
-    for k, v in list(sortedGenes.items()):
-        if v["contig"] not in scaff2genes:
-            scaff2genes[v["contig"]] = [k]
-        else:
-            scaff2genes[v["contig"]].append(k)
-    # get contig lengths
-    scaffLen = fasta2lengths(fasta)
-    # finally write output
-    errors, duplicates, pseudo, nocds = dict2tbl(
-        sortedGenes,
-        scaff2genes,
-        scaffLen,
-        "CFMR",
-        "12345",
-        [],
-        output=tmpTbl,
-        annotations=True,
-        external=True,
-    )
-    # write to Genbank format via table2asn
-    table2asn(
-        tmpTbl,
-        fasta,
-        output=output,
-        table=table,
-        organism=organism,
-        strain=strain,
-        tmpdir=tmpdir,
-        cleanup=cleanup,
-    )
-    os.remove(tmpTbl)
+    try:
+        # load gff into dictionary
+        Genes = gff2dict(gff, fasta, table=table, debug=debug)
+        Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
+        # now sort the dictionary
+        sGenes = sorted(iter(Genes.items()), key=_sortDict)
+        sortedGenes = OrderedDict(sGenes)
+        scaff2genes = {}
+        for k, v in list(sortedGenes.items()):
+            scaff2genes.setdefault(v["contig"], []).append(k)
+        # get contig lengths and genome fasta path
+        fasta_for_asn = fasta
+        if fasta is None or fasta is False:
+            from .gff import is_combined_gff_fasta, split_combined_gff_fasta
+
+            if is_combined_gff_fasta(gff):
+                _, fasta_content = split_combined_gff_fasta(gff)
+                tmpFasta = os.path.join(tmpdir, f"{uuid.uuid4()}.fa")
+                with open(tmpFasta, "w") as out_fa:
+                    out_fa.write(fasta_content.getvalue())
+                fasta_for_asn = tmpFasta
+        scaffLen = fasta2lengths(fasta_for_asn)
+        # finally write output
+        dict2tbl(
+            sortedGenes,
+            scaff2genes,
+            scaffLen,
+            "CFMR",
+            "12345",
+            [],
+            output=tmpTbl,
+            annotations=True,
+            external=True,
+        )
+        # write to Genbank format via table2asn
+        table2asn(
+            tmpTbl,
+            fasta_for_asn,
+            output=output,
+            table=table,
+            organism=organism,
+            strain=strain,
+            tmpdir=tmpdir,
+            cleanup=cleanup,
+        )
+    finally:
+        if os.path.exists(tmpTbl):
+            os.remove(tmpTbl)
+        if tmpFasta and os.path.exists(tmpFasta):
+            os.remove(tmpFasta)
 
 
 def gtf2gff(gff, fasta, output=False, table=1, debug=False, grep=[], grepv=[]):
@@ -764,9 +828,12 @@ def gtf2gff(gff, fasta, output=False, table=1, debug=False, grep=[], grepv=[]):
         annotation file in GTF format
 
     """
+    from .utils import filter_annotations
+
     # load annotation
     Genes = gtf2dict(gff, fasta, table=table, debug=debug)
-    # write to GTF format
+    Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
+    # write to GFF3 format
     dict2gff3(Genes, output=output)
 
 
@@ -799,49 +866,52 @@ def gtf2gbff(
         annotation file in GenBank format
 
     """
-    # write to tbl format
-    tmpTbl = f"{uuid.uuid4()}.tbl"
+    from .utils import filter_annotations
+
+    os.makedirs(tmpdir, exist_ok=True)
+    tmpTbl = os.path.join(tmpdir, f"{uuid.uuid4()}.tbl")
 
     def _sortDict(d):
         return (d[1]["location"][0], d[1]["location"][1])
 
-    # load gff into dictionary
-    Genes = gtf2dict(gtf, fasta, table=table, debug=debug)
-    # now sort the dictionary
-    sGenes = sorted(iter(Genes.items()), key=_sortDict)
-    sortedGenes = OrderedDict(sGenes)
-    scaff2genes = {}
-    for k, v in list(sortedGenes.items()):
-        if v["contig"] not in scaff2genes:
-            scaff2genes[v["contig"]] = [k]
-        else:
-            scaff2genes[v["contig"]].append(k)
-    # get contig lengths
-    scaffLen = fasta2lengths(fasta)
-    # finally write output
-    errors, duplicates, pseudo, nocds = dict2tbl(
-        sortedGenes,
-        scaff2genes,
-        scaffLen,
-        "CFMR",
-        "12345",
-        [],
-        output=tmpTbl,
-        annotations=True,
-        external=True,
-    )
-    # write to Genbank format via table2asn
-    table2asn(
-        tmpTbl,
-        fasta,
-        output=output,
-        table=table,
-        organism=organism,
-        strain=strain,
-        tmpdir=tmpdir,
-        cleanup=cleanup,
-    )
-    os.remove(tmpTbl)
+    try:
+        # load gtf into dictionary
+        Genes = gtf2dict(gtf, fasta, table=table, debug=debug)
+        Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
+        # now sort the dictionary
+        sGenes = sorted(iter(Genes.items()), key=_sortDict)
+        sortedGenes = OrderedDict(sGenes)
+        scaff2genes = {}
+        for k, v in list(sortedGenes.items()):
+            scaff2genes.setdefault(v["contig"], []).append(k)
+        # get contig lengths
+        scaffLen = fasta2lengths(fasta)
+        # finally write output
+        dict2tbl(
+            sortedGenes,
+            scaff2genes,
+            scaffLen,
+            "CFMR",
+            "12345",
+            [],
+            output=tmpTbl,
+            annotations=True,
+            external=True,
+        )
+        # write to Genbank format via table2asn
+        table2asn(
+            tmpTbl,
+            fasta,
+            output=output,
+            table=table,
+            organism=organism,
+            strain=strain,
+            tmpdir=tmpdir,
+            cleanup=cleanup,
+        )
+    finally:
+        if os.path.exists(tmpTbl):
+            os.remove(tmpTbl)
 
 
 def gff2tbl(gff, fasta, output=False, table=1, debug=False, grep=[], grepv=[]):
@@ -864,23 +934,22 @@ def gff2tbl(gff, fasta, output=False, table=1, debug=False, grep=[], grepv=[]):
         annotation file in NCBI TBL format
 
     """
+    from .utils import filter_annotations
 
     def _sortDict(d):
         return (d[1]["location"][0], d[1]["location"][1])
 
     # load gff into dictionary
     Genes = gff2dict(gff, fasta, table=table, debug=debug)
+    Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
     # now sort the dictionary
     sGenes = sorted(iter(Genes.items()), key=_sortDict)
     sortedGenes = OrderedDict(sGenes)
     scaff2genes = {}
     for k, v in list(sortedGenes.items()):
-        if v["contig"] not in scaff2genes:
-            scaff2genes[v["contig"]] = [k]
-        else:
-            scaff2genes[v["contig"]].append(k)
+        scaff2genes.setdefault(v["contig"], []).append(k)
     # get contig lengths
-    scaffLen = fasta2lengths(fasta)
+    scaffLen = _resolve_fasta_lengths(gff, fasta)
     # finally write output
     errors, duplicates, pseudo, nocds = dict2tbl(
         sortedGenes,
@@ -915,21 +984,20 @@ def gtf2tbl(gff, fasta, output=False, table=1, debug=False, grep=[], grepv=[]):
         annotation file in NCBI TBL format
 
     """
+    from .utils import filter_annotations
 
     def _sortDict(d):
         return (d[1]["location"][0], d[1]["location"][1])
 
-    # load gff into dictionary
+    # load gtf into dictionary
     Genes = gtf2dict(gff, fasta, table=table, debug=debug)
+    Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
     # now sort the dictionary
     sGenes = sorted(iter(Genes.items()), key=_sortDict)
     sortedGenes = OrderedDict(sGenes)
     scaff2genes = {}
     for k, v in list(sortedGenes.items()):
-        if v["contig"] not in scaff2genes:
-            scaff2genes[v["contig"]] = [k]
-        else:
-            scaff2genes[v["contig"]].append(k)
+        scaff2genes.setdefault(v["contig"], []).append(k)
     # get contig lengths
     scaffLen = fasta2lengths(fasta)
     # finally write output
@@ -970,8 +1038,11 @@ def gtf2proteins(
         translated amino acids (proteins) in FASTA format
 
     """
-    # load gff into dictionary
+    from .utils import filter_annotations
+
+    # load gtf into dictionary
     Genes = gtf2dict(gff, fasta, table=table, debug=debug)
+    Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
     # write to protein fasta
     _dict2proteins(Genes, output=output, strip_stop=strip_stop)
 
@@ -996,9 +1067,12 @@ def gtf2transcripts(gff, fasta, output=False, table=1, debug=False, grep=[], gre
         translated amino acids (proteins) in FASTA format
 
     """
-    # load gff into dictionary
+    from .utils import filter_annotations
+
+    # load gtf into dictionary
     Genes = gtf2dict(gff, fasta, table=table, debug=debug)
-    # write to protein fasta
+    Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
+    # write to transcript fasta
     _dict2transcripts(Genes, output=output)
 
 
@@ -1022,9 +1096,12 @@ def gtf2cdstranscripts(gff, fasta, output=False, table=1, debug=False, grep=[], 
         translated amino acids (proteins) in FASTA format
 
     """
-    # load gff into dictionary
+    from .utils import filter_annotations
+
+    # load gtf into dictionary
     Genes = gtf2dict(gff, fasta, table=table, debug=debug)
-    # write to protein fasta
+    Genes = filter_annotations(Genes, grep=grep, grepv=grepv)
+    # write to CDS transcript fasta
     _dict2cdstranscripts(Genes, output=output)
 
 
