@@ -2179,18 +2179,25 @@ def best_model_default(
         # now we need to go through the results and choose wisely, single or multiple models
         if len(r) > 0:
             try:
-                besties_by_id = {}
-                for i, x in enumerate(r):
-                    model_id = x[0][0]
-                    model_info = x[0][1]
-                    coords_span = (
-                        min(model_info["coords"])[0],
-                        max(model_info["coords"])[1],
-                    )
-                    model_score = model_info["score"]
-                    if model_id not in besties_by_id or model_score > besties_by_id[model_id][2]:
-                        besties_by_id[model_id] = (model_id, coords_span, model_score, i)
-                besties = set(besties_by_id.values())
+                candidates_by_id = {}
+                for i, sub_candidates in enumerate(r):
+                    for j, (model_id, model_info) in enumerate(sub_candidates):
+                        coords_span = (
+                            min(model_info["coords"])[0],
+                            max(model_info["coords"])[1],
+                        )
+                        model_score = model_info["score"]
+                        if (
+                            model_id not in candidates_by_id
+                            or model_score > candidates_by_id[model_id][2]
+                        ):
+                            candidates_by_id[model_id] = (
+                                model_id,
+                                coords_span,
+                                model_score,
+                                (i, j),
+                            )
+                besties = set(candidates_by_id.values())
             except IndexError as e:
                 if debug is True:
                     sys.stderr.write(f"Error processing sub-loci: {e}\n")
@@ -2199,10 +2206,10 @@ def best_model_default(
 
             if len(besties) == 1:
                 only = next(iter(besties))
-                bm = [r[only[3]][0]]
+                bm = [r[only[3][0]][only[3][1]]]
             elif len(besties) > 1:
                 bms = solve_sub_loci(besties)
-                bm = [r[b[3]][0] for b in bms]
+                bm = [r[b[3][0]][b[3][1]] for b in bms]
         else:
             bm = []
     else:

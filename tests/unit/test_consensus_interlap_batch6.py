@@ -393,3 +393,58 @@ class TestBatch6ScoringClusteringAndHelpers:
 
         # reasonable_model uses 1-based inclusive lengths: (1, 3) is 3 bp >= min_exon=3
         assert consensus.reasonable_model([(1, 3), (20, 120)], min_exon=3, min_intron=10) is True
+
+    def test_best_model_default_sub_loci_bridging_chimera_fallback(self):
+        # Two non-overlapping genemark genes bridged by a chimeric snap model.
+        # Proteins strongly support gm1 (100-300), so gm1 wins overall and chim
+        # outscores gm2 in sub-locus 1. After gm1 wins and excludes chim, gm2
+        # must still be recovered as sub-locus 1's non-overlapping runner-up.
+        locus = {
+            "locus": (100, 700),
+            "genes": [
+                ("gm1", "genemark", [[(100, 300)]], 1),
+                ("gm2", "genemark", [[(500, 700)]], 1),
+                ("chim", "snap", [[(100, 300), (500, 700)]], 1),
+            ],
+            "proteins": [
+                ("p1", "miniprot", [(100, 300)]),
+                ("p2", "miniprot", [(100, 300)]),
+                ("p3", "miniprot", [(100, 300)]),
+                ("p4", "miniprot", [(100, 300)]),
+            ],
+            "transcripts": [],
+            "repeats": [],
+        }
+        weights = {"genemark": 2, "snap": 2}
+        bm = consensus.best_model_default(
+            "L1", "chr1", "+", locus, debug=False, weights=weights, order=weights
+        )
+        assert sorted(x[0] for x in bm) == ["gm1", "gm2"]
+
+        # When a merged model genuinely outscores both split models, only the merged wins.
+        locus_merged_wins = {
+            "locus": (100, 700),
+            "genes": [
+                ("gm1", "genemark", [[(100, 300)]], 1),
+                ("gm2", "genemark", [[(500, 700)]], 1),
+                ("merged", "snap", [[(100, 300), (500, 700)]], 1),
+            ],
+            "proteins": [
+                ("p1", "miniprot", [(100, 300), (500, 700)]),
+                ("p2", "miniprot", [(100, 300), (500, 700)]),
+                ("p3", "miniprot", [(100, 300), (500, 700)]),
+            ],
+            "transcripts": [],
+            "repeats": [],
+        }
+        weights_merged = {"genemark": 2, "snap": 4}
+        bm2 = consensus.best_model_default(
+            "L2",
+            "chr1",
+            "+",
+            locus_merged_wins,
+            debug=False,
+            weights=weights_merged,
+            order=weights_merged,
+        )
+        assert [x[0] for x in bm2] == ["merged"]
