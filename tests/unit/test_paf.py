@@ -220,8 +220,12 @@ class TestPAF:
             temp_fasta_name = temp_fasta.name
 
         try:
-            # The min_mapq parameter is checked but doesn't filter out entries
-            # Let's skip this part of the test
+            # Parse the PAF file with default min_mapq (2): mapq=1 entry is filtered out
+            result = paf2dict(temp_paf_name, temp_fasta_name)
+            assert isinstance(result, dict)
+            assert len(result) == 1
+            assert "OPO1_006208-T1" in result
+            assert "OPO1_006778-T1" not in result
 
             # Parse the PAF file with min_mapq=0
             result = paf2dict(temp_paf_name, temp_fasta_name, min_mapq=0)
